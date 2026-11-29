@@ -83,7 +83,15 @@ pub trait GuiContext: Send + Sync + 'static {
 pub struct AsyncExecutor<P: Plugin> {
     pub(crate) execute_background: Arc<dyn Fn(P::BackgroundTask) + Send + Sync>,
     pub(crate) execute_gui: Arc<dyn Fn(P::BackgroundTask) + Send + Sync>,
+    pub(crate) gui_context: GuiContextSource,
 }
+
+/// Makes a [`GuiContext`] for the plugin instance whether or not its editor is open, or `None` once the instance is
+/// being destroyed. It holds the wrapper weakly, so a plugin can keep it for its whole life without a reference
+/// cycle. Call it and use the context on the main thread only (for instance in a task posted with
+/// [`ProcessContext::execute_gui()`][crate::prelude::ProcessContext::execute_gui()]), and drop the context before the
+/// task returns.
+pub type GuiContextSource = Arc<dyn Fn() -> Option<Arc<dyn GuiContext>> + Send + Sync>;
 
 // Can't derive this since Rust then requires `P` to also be `Clone`able
 impl<P: Plugin> Clone for AsyncExecutor<P> {
@@ -91,6 +99,7 @@ impl<P: Plugin> Clone for AsyncExecutor<P> {
         Self {
             execute_background: self.execute_background.clone(),
             execute_gui: self.execute_gui.clone(),
+            gui_context: self.gui_context.clone(),
         }
     }
 }
@@ -125,6 +134,12 @@ impl<P: Plugin> AsyncExecutor<P> {
     /// your task executor.
     pub fn execute_gui(&self, task: P::BackgroundTask) {
         (self.execute_gui)(task);
+    }
+
+    /// A [`GuiContextSource`] for this instance: lets a plugin set its own parameters as host gestures (from a GUI
+    /// task) while no editor is open, for instance to write back a value it derived from another parameter.
+    pub fn gui_context_source(&self) -> GuiContextSource {
+        self.gui_context.clone()
     }
 }
 

@@ -363,6 +363,15 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
                     }
                 }),
+                gui_context: Arc::new({
+                    let wrapper = Arc::downgrade(&wrapper);
+
+                    move || {
+                        wrapper
+                            .upgrade()
+                            .map(|wrapper| wrapper.make_gui_context() as Arc<dyn crate::prelude::GuiContext>)
+                    }
+                }),
             })
             .map(|editor| Arc::new(Mutex::new(editor)));
 
