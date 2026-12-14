@@ -732,7 +732,7 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IEditControllerTrait
         // editor. The default implementation returns a None here.
         match self.inner.editor.borrow().as_ref() {
             // The host owns the only reference
-            Some(editor) => ComWrapper::new(WrapperView::new(self.inner.clone(), editor.clone()))
+            Some(editor) => WrapperView::new(self.inner.clone(), editor.clone())
                 .to_com_ptr::<IPlugView>()
                 .unwrap()
                 .into_raw(),

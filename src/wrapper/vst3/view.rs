@@ -10,7 +10,7 @@ use vst3::Steinberg::{
     IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewContentScaleSupport,
     IPlugViewContentScaleSupportTrait, IPlugViewTrait, TBool, ViewRect,
 };
-use vst3::{Class, ComPtr, ComRef};
+use vst3::{Class, ComPtr, ComRef, ComWrapper};
 
 use super::inner::{Task, WrapperInner};
 use super::util::{interface_ptr, ObjectPtr};
@@ -24,7 +24,6 @@ use {
     crate::event_loop::{EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY},
     crossbeam::queue::ArrayQueue,
     libc,
-    vst3::ComWrapper,
     vst3::Steinberg::Linux::{
         FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait,
     },
@@ -109,8 +108,11 @@ struct RunLoopEventHandlerRegistration<P: Vst3Plugin> {
 }
 
 impl<P: Vst3Plugin> WrapperView<P> {
-    pub fn new(inner: Arc<WrapperInner<P>>, editor: Arc<Mutex<Box<dyn Editor>>>) -> Self {
-        Self {
+    pub fn new(
+        inner: Arc<WrapperInner<P>>,
+        editor: Arc<Mutex<Box<dyn Editor>>>,
+    ) -> ComWrapper<Self> {
+        ComWrapper::new(Self {
             inner,
             editor,
             editor_handle: RwLock::new(None),
@@ -118,7 +120,7 @@ impl<P: Vst3Plugin> WrapperView<P> {
             #[cfg(target_os = "linux")]
             run_loop_event_handler: RwLock::new(None),
             scaling_factor: AtomicF32::new(1.0),
-        }
+        })
     }
 
     /// Ask the host to resize the view to the size specified by [`Editor::size()`]. Will return false
@@ -150,8 +152,10 @@ impl<P: Vst3Plugin> WrapperView<P> {
                     bottom: (unscaled_height as f32 * scaling_factor).round() as i32,
                 };
 
-                // SAFETY: This object only ever lives in a `ComWrapper`, see `createView()`
-                let plug_view = interface_ptr::<Self, IPlugView>(self);
+                // SAFETY: `new()` only hands out a `ComWrapper<Self>`
+                let Some(plug_view) = interface_ptr::<Self, IPlugView>(self) else {
+                    return false;
+                };
                 let result = plug_frame.resizeView(plug_view, &mut size);
 
                 debug_assert_eq!(
@@ -312,7 +316,7 @@ impl<P: Vst3Plugin> IPlugViewTrait for WrapperView<P> {
                     .lock()
                     .spawn(parent_handle, self.inner.clone().make_gui_context()),
             );
-            // SAFETY: This object only ever lives in a `ComWrapper`, see `createView()`
+            // SAFETY: `new()` only hands out a `ComWrapper<Self>`
             *self.inner.plug_view.write() = Some(ObjectPtr::from_wrapped(self));
 
             kResultOk

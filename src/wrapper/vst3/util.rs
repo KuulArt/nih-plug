@@ -244,16 +244,17 @@ impl<C: Class> Drop for ObjectPtr<C> {
 unsafe impl<C: Class> Send for ObjectPtr<C> {}
 unsafe impl<C: Class> Sync for ObjectPtr<C> {}
 
-/// A pointer to `obj`'s `I` interface, without touching its reference count.
+/// A pointer to `obj`'s `I` interface, without touching its reference count, or `None` if `I` is not
+/// in `C`'s interface list.
 ///
 /// # Safety
 ///
 /// `obj` must live in a [`ComWrapper`], and `I` must be in `C`'s interface list.
-pub unsafe fn interface_ptr<C: Class, I: Interface>(obj: &C) -> *mut I {
+pub unsafe fn interface_ptr<C: Class, I: Interface>(obj: &C) -> Option<*mut I> {
     let header = <ComWrapper<C> as Wrapper<C>>::header_from_data(obj as *const C as *mut C);
-    let offset = C::Interfaces::query(&I::IID).expect("The interface is not in the class's list");
+    let offset = C::Interfaces::query(&I::IID)?;
 
-    (header as *mut u8).offset(offset) as *mut I
+    Some((header as *mut u8).offset(offset) as *mut I)
 }
 
 #[cfg(test)]
