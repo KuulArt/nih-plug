@@ -1844,12 +1844,13 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IProcessContextRequirementsTrait
     for Wrapper<P, GAIN_REDUCTION>
 {
     unsafe fn getProcessContextRequirements(&self) -> u32 {
-        IProcessContextRequirements_::Flags_::kNeedProjectTimeMusic
+        // The crate's enums are signed on Windows
+        (IProcessContextRequirements_::Flags_::kNeedProjectTimeMusic
             | IProcessContextRequirements_::Flags_::kNeedBarPositionMusic
             | IProcessContextRequirements_::Flags_::kNeedCycleMusic
             | IProcessContextRequirements_::Flags_::kNeedTimeSignature
             | IProcessContextRequirements_::Flags_::kNeedTempo
-            | IProcessContextRequirements_::Flags_::kNeedTransportState
+            | IProcessContextRequirements_::Flags_::kNeedTransportState) as u32
     }
 }
 
