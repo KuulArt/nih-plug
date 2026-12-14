@@ -10,6 +10,16 @@ Since there is no stable release yet, the changes are organized per day in
 reverse chronological order. The main purpose of this document in its current
 state is to list breaking changes.
 
+## [2026-12-14]
+
+### Added
+
+- The CLAP wrapper implements `clap.configurable-audio-ports` (CLAP 1.2) next to
+  `clap.audio-ports-config`. A host's port requests select the
+  `Plugin::AUDIO_IO_LAYOUTS` entry with the same ports and the requested channel
+  counts; the port count can't change this way. clap-wrapper's AU and VST3
+  builds read a plugin's alternate layouts (mono, for one) only through it.
+
 ## [2026-11-24]
 
 ### Added
