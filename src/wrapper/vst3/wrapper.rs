@@ -1952,9 +1952,7 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IUnitInfoTrait for Wrapper<P, GA
     }
 }
 
-impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IGainReductionInfoTrait
-    for Wrapper<P, GAIN_REDUCTION>
-{
+impl<P: Vst3Plugin> IGainReductionInfoTrait for Wrapper<P, true> {
     unsafe fn getGainReductionValueInDb(&self) -> f64 {
         // Hosts can only query this interface if the plugin reports its gain reduction
         match &self.inner.gain_reduction_meter {
