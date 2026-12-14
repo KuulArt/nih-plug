@@ -565,7 +565,7 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IEditControllerTrait
     unsafe fn getParameterInfo(&self, param_index: i32, info: *mut ParameterInfo) -> tresult {
         check_null_ptr!(info);
 
-        if param_index < 0 || param_index > self.getParameterCount() {
+        if param_index < 0 || param_index >= self.getParameterCount() {
             return kInvalidArgument;
         }
 
@@ -1315,7 +1315,7 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IAudioProcessorTrait
                                     .enumerate()
                                 {
                                     let aux_input_idx = aux_input_no + aux_input_start_idx;
-                                    if aux_input_idx > data.numOutputs as usize {
+                                    if aux_input_idx >= data.numInputs as usize {
                                         break;
                                     }
 
@@ -1341,7 +1341,7 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IAudioProcessorTrait
                                     .enumerate()
                                 {
                                     let aux_output_idx = aux_output_no + aux_output_start_idx;
-                                    if aux_output_idx > data.numOutputs as usize {
+                                    if aux_output_idx >= data.numOutputs as usize {
                                         break;
                                     }
 
