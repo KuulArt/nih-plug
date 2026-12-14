@@ -113,6 +113,9 @@ macro_rules! nih_export_vst3 {
                     let cid = &*(cid as *const [u8; 16]);
                     let iid = &*(iid as *const [u8; 16]);
 
+                    // Every failure path leaves null behind, per the SDK convention
+                    *obj = std::ptr::null_mut();
+
                     // This is a poor man's way of treating `$plugin_ty` like an indexable array.
                     // Assuming `self.plugin_infos` is in the same order, we can simply check all of
                     // the registered plugin CIDs for matches using an unrolled loop.
