@@ -22,6 +22,10 @@ use clap_sys::ext::audio_ports::{
 use clap_sys::ext::audio_ports_config::{
     clap_audio_ports_config, clap_plugin_audio_ports_config, CLAP_EXT_AUDIO_PORTS_CONFIG,
 };
+use clap_sys::ext::configurable_audio_ports::{
+    clap_audio_port_configuration_request, clap_plugin_configurable_audio_ports,
+    CLAP_EXT_CONFIGURABLE_AUDIO_PORTS, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT,
+};
 use clap_sys::ext::gui::{
     clap_gui_resize_hints, clap_host_gui, clap_plugin_gui, clap_window, CLAP_EXT_GUI,
     CLAP_WINDOW_API_COCOA, CLAP_WINDOW_API_WIN32, CLAP_WINDOW_API_X11,
@@ -77,6 +81,7 @@ use std::sync::{Arc, Weak};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+use super::configurable_ports::{layout_for_requests, PortRequest};
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
 use super::descriptor::PluginDescriptor;
 use super::ext::gain_adjustment_metering::{
@@ -135,10 +140,13 @@ pub struct Wrapper<P: ClapPlugin> {
     editor_scaling_factor: AtomicF32,
 
     is_processing: AtomicBool,
+    /// Between a successful `clap_plugin::activate()` and `clap_plugin::deactivate()`.
+    /// `clap.configurable-audio-ports` may only change the layout while this is false.
+    is_active: AtomicBool,
     /// Stamped at the start of every `process()` call, see [`Self::audio_stalled()`].
     heartbeat: Heartbeat,
-    /// The current IO configuration, modified through the `clap_plugin_audio_ports_config`
-    /// extension. Initialized to the plugin's first audio IO configuration.
+    /// The current IO configuration, modified through the `clap_plugin_audio_ports_config` and
+    /// `clap_plugin_configurable_audio_ports` extensions. Initialized to the plugin's first audio IO configuration.
     current_audio_io_layout: AtomicCell<AudioIOLayout>,
     /// The current buffer configuration, containing the sample rate and the maximum block size.
     /// Will be set in `clap_plugin::activate()`.
@@ -178,6 +186,8 @@ pub struct Wrapper<P: ClapPlugin> {
     host_callback: ClapPtr<clap_host>,
 
     clap_plugin_audio_ports_config: clap_plugin_audio_ports_config,
+
+    clap_plugin_configurable_audio_ports: clap_plugin_configurable_audio_ports,
 
     // The main `clap_plugin` vtable. A pointer to this `Wrapper<P>` instance is stored in the
     // `plugin_data` field. This pointer is set after creating the `Arc<Wrapper<P>>`.
@@ -564,6 +574,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             editor_scaling_factor: AtomicF32::new(1.0),
 
             is_processing: AtomicBool::new(false),
+            is_active: AtomicBool::new(false),
             heartbeat: Heartbeat::default(),
             current_audio_io_layout: AtomicCell::new(
                 P::AUDIO_IO_LAYOUTS.first().copied().unwrap_or_default(),
@@ -610,6 +621,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                 count: Some(Self::ext_audio_ports_config_count),
                 get: Some(Self::ext_audio_ports_config_get),
                 select: Some(Self::ext_audio_ports_config_select),
+            },
+
+            clap_plugin_configurable_audio_ports: clap_plugin_configurable_audio_ports {
+                can_apply_configuration: Some(Self::ext_configurable_audio_ports_can_apply),
+                apply_configuration: Some(Self::ext_configurable_audio_ports_apply),
             },
 
             clap_plugin_audio_ports: clap_plugin_audio_ports {
@@ -2050,6 +2066,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
             // Also store this for later, so we can reinitialize the plugin after restoring state
             wrapper.current_buffer_config.store(Some(buffer_config));
+            wrapper.is_active.store(true, Ordering::SeqCst);
 
             true
         } else {
@@ -2062,6 +2079,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
         wrapper.plugin.lock().deactivate();
+        wrapper.is_active.store(false, Ordering::SeqCst);
     }
 
     unsafe extern "C" fn start_processing(plugin: *const clap_plugin) -> bool {
@@ -2462,6 +2480,10 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         if id == CLAP_EXT_AUDIO_PORTS_CONFIG {
             &wrapper.clap_plugin_audio_ports_config as *const _ as *const c_void
+        } else if id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS
+            || id == CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT
+        {
+            &wrapper.clap_plugin_configurable_audio_ports as *const _ as *const c_void
         } else if id == CLAP_EXT_AUDIO_PORTS {
             &wrapper.clap_plugin_audio_ports as *const _ as *const c_void
         } else if id == CLAP_EXT_GAIN_ADJUSTMENT_METERING && wrapper.gain_reduction_meter.is_some()
@@ -2591,6 +2613,74 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                 false
             }
+        }
+    }
+
+    /// The `P::AUDIO_IO_LAYOUTS` index `requests` describe, or `None` while active or when no
+    /// declared layout matches.
+    unsafe fn configurable_audio_ports_layout(
+        &self,
+        requests: *const clap_audio_port_configuration_request,
+        request_count: u32,
+    ) -> Option<usize> {
+        if self.is_active.load(Ordering::SeqCst) {
+            nih_debug_assert_failure!("Host tried to configure audio ports while active");
+            return None;
+        }
+        if request_count > 0 && requests.is_null() {
+            return None;
+        }
+
+        let requests: Vec<PortRequest> = (0..request_count as usize)
+            .map(|i| {
+                let request = &*requests.add(i);
+                PortRequest {
+                    is_input: request.is_input,
+                    port_index: request.port_index,
+                    channel_count: request.channel_count,
+                    port_type: (!request.port_type.is_null())
+                        .then(|| CStr::from_ptr(request.port_type)),
+                }
+            })
+            .collect();
+
+        layout_for_requests(
+            P::AUDIO_IO_LAYOUTS,
+            &self.current_audio_io_layout.load(),
+            &requests,
+        )
+    }
+
+    unsafe extern "C" fn ext_configurable_audio_ports_can_apply(
+        plugin: *const clap_plugin,
+        requests: *const clap_audio_port_configuration_request,
+        request_count: u32,
+    ) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
+        wrapper
+            .configurable_audio_ports_layout(requests, request_count)
+            .is_some()
+    }
+
+    unsafe extern "C" fn ext_configurable_audio_ports_apply(
+        plugin: *const clap_plugin,
+        requests: *const clap_audio_port_configuration_request,
+        request_count: u32,
+    ) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
+        match wrapper.configurable_audio_ports_layout(requests, request_count) {
+            Some(index) => {
+                wrapper
+                    .current_audio_io_layout
+                    .store(P::AUDIO_IO_LAYOUTS[index]);
+
+                true
+            }
+            None => false,
         }
     }
 
