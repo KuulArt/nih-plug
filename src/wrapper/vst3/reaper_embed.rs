@@ -1,5 +1,5 @@
 //! REAPER's `IReaperUIEmbedInterface` VST3 extension and its bitmap, `REAPER_FXEMBED_IBitmap`.
-//! These are not part of the VST3 SDK or `vst3-sys`. Ported from the REAPER SDK's
+//! These are not part of the VST3 SDK or the `vst3` crate. Ported from the REAPER SDK's
 //! `reaper_plugin_fx_embed.h` and `reaper_vst3_interfaces.h`
 //! (<https://github.com/justinfrankel/reaper-sdk>), altered (translated to Rust), distributed
 //! under their licence:
@@ -21,22 +21,22 @@
 use std::ffi::c_void;
 
 use parking_lot::Mutex;
-use vst3_com::interfaces::iunknown::IUnknown;
-use vst3_sys::com_interface;
 
 use crate::prelude::GuiContext;
 use crate::reaper_embed::{
     msg, EmbedCanvas, EmbedInfo, EmbedMouse, EmbedPlace, RawDrawInfo, RawSizeHints, ReaperEmbed,
 };
 
-// Alias needed for the `com_interface` macro
-use vst3_sys as vst3_com;
-
-/// Queried by REAPER 6.24+ from the plugin's `IEditController`.
-#[com_interface("049BF9E7-BC74-EAD0-C410-1E867F725981")]
-pub trait IReaperUIEmbedInterface: IUnknown {
-    /// `msg` is a `REAPER_FXEMBED_WM_*`; `parm2` and `parm3` depend on it.
-    unsafe fn embed_message(&self, msg: i32, parm2: isize, parm3: isize) -> isize;
+com_interface! {
+    /// Queried by REAPER 6.24+ from the plugin's `IEditController`.
+    pub interface IReaperUIEmbedInterface {
+        // DECLARE_CLASS_IID (IReaperUIEmbedInterface, 0x049bf9e7, 0xbc74ead0, 0xc4101e86, 0x7f725981)
+        iid: (0x049BF9E7, 0xBC74EAD0, 0xC4101E86, 0x7F725981),
+        vtbl: IReaperUIEmbedInterfaceVtbl,
+        trait: IReaperUIEmbedInterfaceTrait,
+        /// `msg` is a `REAPER_FXEMBED_WM_*`; `parm2` and `parm3` depend on it.
+        fn embed_message(&self, msg: i32, parm2: isize, parm3: isize) -> isize;
+    }
 }
 
 /// `REAPER_FXEMBED_IBitmap` (an alias of WDL's `LICE_IBitmap`): a C++ class, called through its

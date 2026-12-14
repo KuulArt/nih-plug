@@ -10,6 +10,15 @@ Since there is no stable release yet, the changes are organized per day in
 reverse chronological order. The main purpose of this document in its current
 state is to list breaking changes.
 
+## [2026-12-14]
+
+### Changed
+
+- The VST3 wrapper now uses the MIT/Apache-2.0 `vst3` crate instead of the
+  GPLv3 `vst3-sys` bindings. `nih_plug::wrapper::vst3::vst3_sys` is replaced by
+  `nih_plug::wrapper::vst3::vst3`. Plugins see no other change: class IDs,
+  parameters, state and the host-facing interfaces are the same.
+
 ## [2026-11-24]
 
 ### Added

@@ -226,12 +226,14 @@ examples.
 ## Licensing
 
 The framework, its libraries, and the example plugins in `plugins/examples/` are
-all licensed under the [ISC license](https://www.isc.org/licenses/). However,
-the [VST3 bindings](https://github.com/RustAudio/vst3-sys) used by
-`nih_export_vst3!()` are licensed under the GPLv3 license. This means that
-unless you replace these bindings with your own bindings made from scratch, any
-VST3 plugins built with NIH-plug need to be able to comply with the terms of the
-GPLv3 license.
+all licensed under the [ISC license](https://www.isc.org/licenses/). The
+[VST3 bindings](https://github.com/coupler-rs/vst3-rs) used by
+`nih_export_vst3!()` (the `vst3` crate) are dual licensed under the MIT and
+Apache-2.0 licenses and are generated from the VST3 SDK, which Steinberg has
+released under the MIT license since version 3.8. VST3 plugins built with this
+fork therefore no longer need to comply with the GPLv3 license. REAPER's
+`IReaperUIEmbedInterface` is ported from the REAPER SDK under its zlib-style
+license, see `src/wrapper/vst3/reaper_embed.rs`.
 
 The other plugins in the `plugins/` directory may be licensed under the GPLv3
 license. Check the plugin's `Cargo.toml` file for more information.
