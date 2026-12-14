@@ -591,8 +591,8 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IEditControllerTrait
             info.id = VST3_MIDI_PARAMS_START + midi_param_relative_idx;
             u16strlcpy(&mut info.title, &name);
             u16strlcpy(&mut info.shortTitle, &name);
+            // kIsHidden is `1 << 4`
             info.flags = ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 | (1 << 4);
-        // kIsHidden
         } else {
             let param_hash = &self.inner.param_hashes[param_index as usize];
             let param_unit = &self
@@ -619,8 +619,8 @@ impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IEditControllerTrait
                 info.flags |= ParameterInfo_::ParameterFlags_::kCanAutomate as i32;
             }
             if hidden {
+                // kIsHidden is `1 << 4`
                 info.flags |= ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 | (1 << 4);
-                // kIsHidden
             }
             if is_bypass {
                 info.flags |= ParameterInfo_::ParameterFlags_::kIsBypass as i32;
