@@ -6,30 +6,33 @@ use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use vst3_com::vst::{DataEvent, IProcessContextRequirementsFlags, ProcessModes};
-use vst3_sys::base::{kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, TBool};
-use vst3_sys::base::{IBStream, IPluginBase};
-use vst3_sys::interfaces::iunknown::IUnknownVPtr;
-use vst3_sys::interfaces::IUnknown;
-use vst3_sys::utils::SharedVstPtr;
-use vst3_sys::vst::{
-    kNoParamId, kNoParentUnitId, kNoProgramListId, kRootUnitId, Event, EventTypes, IAudioProcessor,
-    IComponent, IEditController, IEventList, IMidiMapping, INoteExpressionController,
-    IParamValueQueue, IParameterChanges, IProcessContextRequirements, IUnitInfo,
-    LegacyMidiCCOutEvent, NoteExpressionTypeInfo, NoteExpressionValueDescription, NoteOffEvent,
-    NoteOnEvent, ParameterFlags, PolyPressureEvent, ProgramListInfo, TChar, UnitInfo,
+use vst3::com_scrape_types::{Guid, Unknown};
+use vst3::Steinberg::Vst::{
+    kNoParamId, kNoParentUnitId, kNoProgramListId, kRootUnitId, BusDirection, BusDirections_,
+    BusInfo, BusInfo_, BusTypes_, CtrlNumber, DataEvent, Event, Event_, IAudioProcessor,
+    IAudioProcessorTrait, IComponent, IComponentHandler, IComponentTrait, IEditController,
+    IEditControllerTrait, IEventListTrait, IMidiMapping, IMidiMappingTrait,
+    INoteExpressionController, INoteExpressionControllerTrait, IParamValueQueueTrait,
+    IParameterChangesTrait, IProcessContextRequirements, IProcessContextRequirementsTrait,
+    IProcessContextRequirements_, IUnitInfo, IUnitInfoTrait, IoMode, LegacyMIDICCOutEvent,
+    MediaType, MediaTypes_, NoteExpressionTypeInfo, NoteExpressionValueDescription, NoteOffEvent,
+    NoteOnEvent, ParamID, ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessData,
+    ProcessModes_, ProcessSetup, ProgramListInfo, RoutingInfo, SpeakerArr, SpeakerArrangement,
+    String128, SymbolicSampleSizes_, TChar, UnitInfo,
 };
-use vst3_sys::{ComInterface, VST3};
+use vst3::Steinberg::{
+    kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, FIDString, FUnknown,
+    IBStream, IBStreamTrait, IBStream_, IPlugView, IPluginBaseTrait, TBool, TUID,
+};
+use vst3::{Class, ComRef, ComWrapper};
 use widestring::U16CStr;
 
 use super::context::WrapperGuiContext;
-use super::gain_reduction::IGainReductionInfo;
+use super::gain_reduction::{IGainReductionInfo, IGainReductionInfoTrait};
 use super::inner::{ProcessEvent, WrapperInner};
 use super::note_expressions::{self, NoteExpressionController};
-use super::reaper_embed::{self, IReaperUIEmbedInterface};
-use super::util::{
-    u16strlcpy, VstPtr, VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START,
-};
+use super::reaper_embed::{self, IReaperUIEmbedInterface, IReaperUIEmbedInterfaceTrait};
+use super::util::{u16strlcpy, VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START};
 use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
 use super::view::WrapperView;
 use crate::prelude::{
@@ -41,103 +44,81 @@ use crate::wrapper::state;
 use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
 use crate::wrapper::util::{clamp_input_event_timing, clamp_output_event_timing, process_wrapper};
 
-// Alias needed for the VST3 attribute macro
-use vst3_sys as vst3_com;
-
-#[VST3(implements(
-    IComponent,
-    IEditController,
-    IAudioProcessor,
-    IMidiMapping,
-    INoteExpressionController,
-    IProcessContextRequirements,
-    IUnitInfo,
-    IGainReductionInfo,
-    IReaperUIEmbedInterface
-))]
-pub struct Wrapper<P: Vst3Plugin> {
+/// The plugin instance the host talks to. `GAIN_REDUCTION` says whether it implements
+/// `IGainReductionInfo`: a COM class's interface list is fixed, and only plugins that report their
+/// gain reduction should claim the interface, or hosts like REAPER show a gain reduction meter for
+/// every NIH-plug plugin. [`create_instance()`] picks the class once the plugin exists.
+pub struct Wrapper<P: Vst3Plugin, const GAIN_REDUCTION: bool> {
     inner: Arc<WrapperInner<P>>,
     /// The param context the REAPER embedded view writes through, made at its first message. It
     /// holds `inner`, so it is dropped before `inner`'s count is checked.
     embed_context: AtomicRefCell<Option<Arc<WrapperGuiContext<P>>>>,
 }
 
-impl<P: Vst3Plugin> Wrapper<P> {
-    pub fn new() -> Box<Self> {
-        let wrapper = Self::allocate(WrapperInner::new(), AtomicRefCell::new(None));
-        if wrapper.inner.gain_reduction_meter.is_none() {
-            // SAFETY: The host has not received this object yet
-            unsafe { wrapper.hide_gain_reduction_info() };
-        }
+impl<P: Vst3Plugin> Class for Wrapper<P, false> {
+    type Interfaces = (
+        IComponent,
+        IEditController,
+        IAudioProcessor,
+        IMidiMapping,
+        INoteExpressionController,
+        IProcessContextRequirements,
+        IUnitInfo,
+        IReaperUIEmbedInterface,
+    );
+}
 
-        wrapper
-    }
+impl<P: Vst3Plugin> Class for Wrapper<P, true> {
+    type Interfaces = (
+        IComponent,
+        IEditController,
+        IAudioProcessor,
+        IMidiMapping,
+        INoteExpressionController,
+        IProcessContextRequirements,
+        IUnitInfo,
+        IGainReductionInfo,
+        IReaperUIEmbedInterface,
+    );
+}
 
-    /// The `VST3` attribute macro's `QueryInterface()` always exposes every interface from the
-    /// `implements(...)` list. Plugins that don't report their gain reduction should not claim to
-    /// implement `IGainReductionInfo`, so this points the `QueryInterface()` entry of each of this
-    /// object's vtables to [`query_interface_without_gain_reduction()`].
-    ///
-    /// # Safety
-    ///
-    /// This must be called before the object is shared with the host.
-    unsafe fn hide_gain_reduction_info(&self) {
-        // `CoClass` requires the vtable pointers to be the struct's first fields, in
-        // `implements(...)` order. Each object owns its own vtables, and each vtable starts with
-        // `IUnknown`'s vtable.
-        macro_rules! replace_query_interface {
-            ($($vptr:ident => $index:literal),*) => {$(
-                nih_debug_assert_eq!(
-                    std::ptr::addr_of!(self.$vptr) as usize - self as *const Self as usize,
-                    $index * mem::size_of::<*const c_void>()
-                );
-                (*(self.$vptr as *mut <dyn IUnknown as ComInterface>::VTable)).QueryInterface =
-                    query_interface_without_gain_reduction::<P, $index>;
-            )*};
-        }
-
-        replace_query_interface!(
-            __icomponentvptr => 0,
-            __ieditcontrollervptr => 1,
-            __iaudioprocessorvptr => 2,
-            __imidimappingvptr => 3,
-            __inoteexpressioncontrollervptr => 4,
-            __iprocesscontextrequirementsvptr => 5,
-            __iunitinfovptr => 6,
-            __igainreductioninfovptr => 7,
-            __ireaperuiembedinterfacevptr => 8
-        );
+/// Create an instance of `P` and return its `iid` interface, owned by the caller, or `None` if the
+/// instance doesn't implement `iid`.
+pub fn create_instance<P: Vst3Plugin>(iid: &Guid) -> Option<*mut c_void> {
+    let inner = WrapperInner::new();
+    if inner.gain_reduction_meter.is_some() {
+        query_new(ComWrapper::new(Wrapper::<P, true>::new(inner)), iid)
+    } else {
+        query_new(ComWrapper::new(Wrapper::<P, false>::new(inner)), iid)
     }
 }
 
-/// The `QueryInterface()` for the vtable pointer at index `VPTR_INDEX` of a [`Wrapper`] whose
-/// plugin doesn't report its gain reduction. See [`Wrapper::hide_gain_reduction_info()`].
-unsafe extern "system" fn query_interface_without_gain_reduction<
-    P: Vst3Plugin,
-    const VPTR_INDEX: usize,
->(
-    this: *mut IUnknownVPtr,
-    riid: *const vst3_sys::IID,
-    obj: *mut *mut c_void,
-) -> tresult {
-    if *riid == <dyn IGainReductionInfo as ComInterface>::IID {
-        *obj = std::ptr::null_mut();
-        return kNoInterface;
-    }
+/// `QueryInterface()` on a new object. `obj`'s own reference is released, so the object is freed
+/// again if the query fails.
+fn query_new<C: Class>(obj: ComWrapper<C>, iid: &Guid) -> Option<*mut c_void> {
+    let unknown = obj.as_com_ref::<FUnknown>()?;
 
-    let wrapper = &*(this.sub(VPTR_INDEX) as *const Wrapper<P>);
-    wrapper.query_interface(riid, obj)
+    unsafe { FUnknown::query_interface(unknown.as_ptr(), iid) }
 }
 
-impl<P: Vst3Plugin> Drop for Wrapper<P> {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> Wrapper<P, GAIN_REDUCTION> {
+    fn new(inner: Arc<WrapperInner<P>>) -> Self {
+        Self {
+            inner,
+            embed_context: AtomicRefCell::new(None),
+        }
+    }
+}
+
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> Drop for Wrapper<P, GAIN_REDUCTION> {
     fn drop(&mut self) {
         self.embed_context.borrow_mut().take();
         nih_debug_assert_eq!(Arc::strong_count(&self.inner), 1);
     }
 }
 
-impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
-    unsafe fn initialize(&self, _context: *mut c_void) -> tresult {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IPluginBaseTrait for Wrapper<P, GAIN_REDUCTION> {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
         // We currently don't need or allow any initialization logic
         kResultOk
     }
@@ -147,31 +128,25 @@ impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> IComponent for Wrapper<P> {
-    unsafe fn get_controller_class_id(&self, _tuid: *mut vst3_sys::IID) -> tresult {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IComponentTrait for Wrapper<P, GAIN_REDUCTION> {
+    unsafe fn getControllerClassId(&self, _tuid: *mut TUID) -> tresult {
         // We won't separate the edit controller to keep the implementation a bit smaller
         kNoInterface
     }
 
-    unsafe fn set_io_mode(&self, _mode: vst3_sys::vst::IoMode) -> tresult {
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
         // Not quite sure what the point of this is when the processing setup also receives similar
         // information
         kResultOk
     }
 
-    unsafe fn get_bus_count(
-        &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
-    ) -> i32 {
+    unsafe fn getBusCount(&self, type_: MediaType, dir: BusDirection) -> i32 {
         let current_audio_io_layout = self.inner.current_audio_io_layout.load();
 
         // A plugin has a main input and output bus if the default number of channels is non-zero,
         // and a plugin can also have auxiliary input and output busses
         match type_ {
-            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
-                && dir == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
+            x if x == MediaTypes_::kAudio as i32 && dir == BusDirections_::kInput as i32 => {
                 let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
                     1
                 } else {
@@ -181,9 +156,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
                 main_busses + aux_busses
             }
-            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
-                && dir == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
+            x if x == MediaTypes_::kAudio as i32 && dir == BusDirections_::kOutput as i32 => {
                 let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
                     1
                 } else {
@@ -193,14 +166,14 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
                 main_busses + aux_busses
             }
-            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
-                && dir == vst3_sys::vst::BusDirections::kInput as i32
+            x if x == MediaTypes_::kEvent as i32
+                && dir == BusDirections_::kInput as i32
                 && P::MIDI_INPUT >= MidiConfig::Basic =>
             {
                 1
             }
-            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
-                && dir == vst3_sys::vst::BusDirections::kOutput as i32
+            x if x == MediaTypes_::kEvent as i32
+                && dir == BusDirections_::kOutput as i32
                 && P::MIDI_OUTPUT >= MidiConfig::Basic =>
             {
                 1
@@ -209,42 +182,39 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         }
     }
 
-    unsafe fn get_bus_info(
+    unsafe fn getBusInfo(
         &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
+        type_: MediaType,
+        dir: BusDirection,
         index: i32,
-        info: *mut vst3_sys::vst::BusInfo,
+        info: *mut BusInfo,
     ) -> tresult {
         check_null_ptr!(info);
 
         let current_audio_io_layout = self.inner.current_audio_io_layout.load();
 
         match (type_, dir, index) {
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
+            (t, d, _) if t == MediaTypes_::kAudio as i32 && d == BusDirections_::kInput as i32 => {
                 *info = mem::zeroed();
 
                 let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
+                info.mediaType = MediaTypes_::kAudio as i32;
                 info.direction = dir;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                info.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
 
                 let has_main_input = current_audio_io_layout.main_input_channels.is_some();
                 let aux_input_start_idx = if has_main_input { 1 } else { 0 };
                 let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
                 if index == 0 && has_main_input {
-                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                    info.channel_count =
+                    info.busType = BusTypes_::kMain as i32;
+                    info.channelCount =
                         current_audio_io_layout.main_input_channels.unwrap().get() as i32;
                     u16strlcpy(&mut info.name, &current_audio_io_layout.main_input_name());
 
                     kResultOk
                 } else if aux_input_idx < current_audio_io_layout.aux_input_ports.len() {
-                    info.bus_type = vst3_sys::vst::BusTypes::kAux as i32;
-                    info.channel_count =
+                    info.busType = BusTypes_::kAux as i32;
+                    info.channelCount =
                         current_audio_io_layout.aux_input_ports[aux_input_idx].get() as i32;
                     u16strlcpy(
                         &mut info.name,
@@ -258,25 +228,22 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                     kInvalidArgument
                 }
             }
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
+            (t, d, _) if t == MediaTypes_::kAudio as i32 && d == BusDirections_::kOutput as i32 => {
                 *info = mem::zeroed();
 
                 let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
+                info.mediaType = MediaTypes_::kAudio as i32;
                 info.direction = dir;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                info.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
 
                 let has_main_output = current_audio_io_layout.main_output_channels.is_some();
                 let aux_output_start_idx = if has_main_output { 1 } else { 0 };
                 let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
                 if index == 0 && has_main_output {
-                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
+                    info.busType = BusTypes_::kMain as i32;
                     // NOTE: See above, this becomes a 0 channel output if the plugin doesn't have a
                     //       main output
-                    info.channel_count = current_audio_io_layout
+                    info.channelCount = current_audio_io_layout
                         .main_output_channels
                         .map(NonZeroU32::get)
                         .unwrap_or_default() as i32;
@@ -284,8 +251,8 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
                     kResultOk
                 } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
-                    info.bus_type = vst3_sys::vst::BusTypes::kAux as i32;
-                    info.channel_count =
+                    info.busType = BusTypes_::kAux as i32;
+                    info.channelCount =
                         current_audio_io_layout.aux_output_ports[aux_output_idx].get() as i32;
                     u16strlcpy(
                         &mut info.name,
@@ -300,45 +267,45 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                 }
             }
             (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32
+                if t == MediaTypes_::kEvent as i32
+                    && d == BusDirections_::kInput as i32
                     && P::MIDI_INPUT >= MidiConfig::Basic =>
             {
                 *info = mem::zeroed();
 
                 let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                info.direction = vst3_sys::vst::BusDirections::kInput as i32;
-                info.channel_count = 16;
+                info.mediaType = MediaTypes_::kEvent as i32;
+                info.direction = BusDirections_::kInput as i32;
+                info.channelCount = 16;
                 u16strlcpy(&mut info.name, "Note Input");
-                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                info.busType = BusTypes_::kMain as i32;
+                info.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
                 kResultOk
             }
             (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32
+                if t == MediaTypes_::kEvent as i32
+                    && d == BusDirections_::kOutput as i32
                     && P::MIDI_OUTPUT >= MidiConfig::Basic =>
             {
                 *info = mem::zeroed();
 
                 let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                info.direction = vst3_sys::vst::BusDirections::kOutput as i32;
-                info.channel_count = 16;
+                info.mediaType = MediaTypes_::kEvent as i32;
+                info.direction = BusDirections_::kOutput as i32;
+                info.channelCount = 16;
                 u16strlcpy(&mut info.name, "Note Output");
-                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                info.busType = BusTypes_::kMain as i32;
+                info.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
                 kResultOk
             }
             _ => kInvalidArgument,
         }
     }
 
-    unsafe fn get_routing_info(
+    unsafe fn getRoutingInfo(
         &self,
-        in_info: *mut vst3_sys::vst::RoutingInfo,
-        out_info: *mut vst3_sys::vst::RoutingInfo,
+        in_info: *mut RoutingInfo,
+        out_info: *mut RoutingInfo,
     ) -> tresult {
         check_null_ptr!(in_info, out_info);
 
@@ -348,26 +315,26 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
         let in_info = &*in_info;
         let out_info = &mut *out_info;
-        match (in_info.media_type, in_info.bus_index) {
+        match (in_info.mediaType, in_info.busIndex) {
             (t, 0)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                if t == MediaTypes_::kAudio as i32
                     // We only have an IO pair when the plugin has both a main input and a main output
                     && current_audio_io_layout.main_input_channels.is_some()
                     && current_audio_io_layout.main_output_channels.is_some() =>
             {
-                out_info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
-                out_info.bus_index = in_info.bus_index;
+                out_info.mediaType = MediaTypes_::kAudio as i32;
+                out_info.busIndex = in_info.busIndex;
                 out_info.channel = in_info.channel;
 
                 kResultOk
             }
             (t, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                if t == MediaTypes_::kEvent as i32
                     && P::MIDI_INPUT >= MidiConfig::Basic
                     && P::MIDI_OUTPUT >= MidiConfig::Basic =>
             {
-                out_info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                out_info.bus_index = in_info.bus_index;
+                out_info.mediaType = MediaTypes_::kEvent as i32;
+                out_info.busIndex = in_info.busIndex;
                 out_info.channel = in_info.channel;
 
                 kResultOk
@@ -376,22 +343,19 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         }
     }
 
-    unsafe fn activate_bus(
+    unsafe fn activateBus(
         &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
+        type_: MediaType,
+        dir: BusDirection,
         index: i32,
-        _state: vst3_sys::base::TBool,
+        _state: TBool,
     ) -> tresult {
         let current_audio_io_layout = self.inner.current_audio_io_layout.load();
 
         // We don't support this, but the validator will get very angry with us if we let it know
         // that
         match (type_, dir, index) {
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
+            (t, d, _) if t == MediaTypes_::kAudio as i32 && d == BusDirections_::kInput as i32 => {
                 let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
                     1
                 } else {
@@ -405,10 +369,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                     kInvalidArgument
                 }
             }
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
+            (t, d, _) if t == MediaTypes_::kAudio as i32 && d == BusDirections_::kOutput as i32 => {
                 let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
                     1
                 } else {
@@ -423,15 +384,15 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                 }
             }
             (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32
+                if t == MediaTypes_::kEvent as i32
+                    && d == BusDirections_::kInput as i32
                     && P::MIDI_INPUT >= MidiConfig::Basic =>
             {
                 kResultOk
             }
             (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32
+                if t == MediaTypes_::kEvent as i32
+                    && d == BusDirections_::kOutput as i32
                     && P::MIDI_OUTPUT >= MidiConfig::Basic =>
             {
                 kResultOk
@@ -440,7 +401,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         }
     }
 
-    unsafe fn set_active(&self, state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
         // We could call initialize in `IAudioProcessor::setup_processing()`, but REAPER will set
         // the bus arrangements between that function and this function. So to be able to handle
         // custom channel layout overrides we need to initialize here.
@@ -482,10 +443,10 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         }
     }
 
-    unsafe fn set_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
         check_null_ptr!(state);
 
-        let state = state.upgrade().unwrap();
+        let state = ComRef::from_raw_unchecked(state);
 
         // We need to know how large the state is before we can read it. The current position can be
         // zero, but it can also be something else. Bitwig prepends the preset header in the stream,
@@ -493,10 +454,14 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         let mut current_pos = 0;
         let mut eof_pos = 0;
         if state.tell(&mut current_pos) != kResultOk
-            || state.seek(0, vst3_sys::base::kIBSeekEnd, &mut eof_pos) != kResultOk
+            || state.seek(
+                0,
+                IBStream_::IStreamSeekMode_::kIBSeekEnd as i32,
+                &mut eof_pos,
+            ) != kResultOk
             || state.seek(
                 current_pos,
-                vst3_sys::base::kIBSeekSet,
+                IBStream_::IStreamSeekMode_::kIBSeekSet as i32,
                 std::ptr::null_mut(),
             ) != kResultOk
         {
@@ -535,10 +500,10 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
         }
     }
 
-    unsafe fn get_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         check_null_ptr!(state);
 
-        let state = state.upgrade().unwrap();
+        let state = ComRef::from_raw_unchecked(state);
 
         let serialized = state::serialize_json::<P>(
             self.inner.params.clone(),
@@ -548,7 +513,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             Ok(serialized) => {
                 let mut num_bytes_written = 0;
                 let result = state.write(
-                    serialized.as_ptr() as *const c_void,
+                    serialized.as_ptr() as *mut c_void,
                     serialized.len() as i32,
                     &mut num_bytes_written,
                 );
@@ -568,25 +533,27 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> IEditController for Wrapper<P> {
-    unsafe fn set_component_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IEditControllerTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
         // We have a single file component, so we don't need to do anything here
         kResultOk
     }
 
-    unsafe fn set_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
         // We don't store any separate state here. The plugin's state will have been restored
         // through the component. Calling that same function here will likely lead to duplicate
         // state restores
         kResultOk
     }
 
-    unsafe fn get_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
         // Same for this function
         kResultOk
     }
 
-    unsafe fn get_parameter_count(&self) -> i32 {
+    unsafe fn getParameterCount(&self) -> i32 {
         // We need to add a whole bunch of parameters if the plugin accepts MIDI CCs
         if P::MIDI_INPUT >= MidiConfig::MidiCCs {
             self.inner.param_hashes.len() as i32 + VST3_MIDI_NUM_PARAMS as i32
@@ -595,14 +562,10 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
         }
     }
 
-    unsafe fn get_parameter_info(
-        &self,
-        param_index: i32,
-        info: *mut vst3_sys::vst::ParameterInfo,
-    ) -> tresult {
+    unsafe fn getParameterInfo(&self, param_index: i32, info: *mut ParameterInfo) -> tresult {
         check_null_ptr!(info);
 
-        if param_index < 0 || param_index > self.get_parameter_count() {
+        if param_index < 0 || param_index > self.getParameterCount() {
             return kInvalidArgument;
         }
 
@@ -627,8 +590,9 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
 
             info.id = VST3_MIDI_PARAMS_START + midi_param_relative_idx;
             u16strlcpy(&mut info.title, &name);
-            u16strlcpy(&mut info.short_title, &name);
-            info.flags = ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
+            u16strlcpy(&mut info.shortTitle, &name);
+            info.flags = ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 | (1 << 4);
+        // kIsHidden
         } else {
             let param_hash = &self.inner.param_hashes[param_index as usize];
             let param_unit = &self
@@ -645,35 +609,36 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
 
             info.id = *param_hash;
             u16strlcpy(&mut info.title, param_ptr.name());
-            u16strlcpy(&mut info.short_title, param_ptr.name());
+            u16strlcpy(&mut info.shortTitle, param_ptr.name());
             u16strlcpy(&mut info.units, param_ptr.unit());
-            info.step_count = param_ptr.step_count().unwrap_or(0) as i32;
-            info.default_normalized_value = default_value as f64;
-            info.unit_id = *param_unit;
+            info.stepCount = param_ptr.step_count().unwrap_or(0) as i32;
+            info.defaultNormalizedValue = default_value as f64;
+            info.unitId = *param_unit;
             info.flags = 0;
             if automatable && !hidden {
-                info.flags |= ParameterFlags::kCanAutomate as i32;
+                info.flags |= ParameterInfo_::ParameterFlags_::kCanAutomate as i32;
             }
             if hidden {
-                info.flags |= ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
+                info.flags |= ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 | (1 << 4);
+                // kIsHidden
             }
             if is_bypass {
-                info.flags |= ParameterFlags::kIsBypass as i32;
+                info.flags |= ParameterInfo_::ParameterFlags_::kIsBypass as i32;
             }
         }
 
         kResultOk
     }
 
-    unsafe fn get_param_string_by_value(
+    unsafe fn getParamStringByValue(
         &self,
         id: u32,
         value_normalized: f64,
-        string: *mut TChar,
+        string: *mut String128,
     ) -> tresult {
         check_null_ptr!(string);
 
-        let dest = &mut *(string as *mut [TChar; 128]);
+        let dest = &mut *string;
 
         // TODO: We don't implement these methods at all for our generated MIDI CC parameters,
         //       should be fine right? They should be hidden anyways.
@@ -690,15 +655,15 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
         }
     }
 
-    unsafe fn get_param_value_by_string(
+    unsafe fn getParamValueByString(
         &self,
         id: u32,
-        string: *const TChar,
+        string: *mut TChar,
         value_normalized: *mut f64,
     ) -> tresult {
         check_null_ptr!(string, value_normalized);
 
-        let string = match U16CStr::from_ptr_str(string as *const u16).to_string() {
+        let string = match U16CStr::from_ptr_str(string).to_string() {
             Ok(s) => s,
             Err(_) => return kInvalidArgument,
         };
@@ -717,28 +682,28 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
         }
     }
 
-    unsafe fn normalized_param_to_plain(&self, id: u32, value_normalized: f64) -> f64 {
+    unsafe fn normalizedParamToPlain(&self, id: u32, value_normalized: f64) -> f64 {
         match self.inner.param_by_hash.get(&id) {
             Some(param_ptr) => param_ptr.preview_plain(value_normalized as f32) as f64,
             _ => value_normalized,
         }
     }
 
-    unsafe fn plain_param_to_normalized(&self, id: u32, plain_value: f64) -> f64 {
+    unsafe fn plainParamToNormalized(&self, id: u32, plain_value: f64) -> f64 {
         match self.inner.param_by_hash.get(&id) {
             Some(param_ptr) => param_ptr.preview_normalized(plain_value as f32) as f64,
             _ => plain_value,
         }
     }
 
-    unsafe fn get_param_normalized(&self, id: u32) -> f64 {
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
         match self.inner.param_by_hash.get(&id) {
             Some(param_ptr) => param_ptr.modulated_normalized_value() as f64,
             _ => 0.5,
         }
     }
 
-    unsafe fn set_param_normalized(&self, id: u32, value: f64) -> tresult {
+    unsafe fn setParamNormalized(&self, id: u32, value: f64) -> tresult {
         // If the plugin is currently processing audio, then this parameter change will also be sent
         // to the process function
         if !self.inner.audio_stalled() {
@@ -754,32 +719,36 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
             .set_normalized_value_by_hash(id, value as f32, sample_rate)
     }
 
-    unsafe fn set_component_handler(
-        &self,
-        handler: SharedVstPtr<dyn vst3_sys::vst::IComponentHandler>,
-    ) -> tresult {
-        *self.inner.component_handler.borrow_mut() = handler.upgrade().map(VstPtr::from);
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        // The host only lends us `handler`, so we take our own reference
+        *self.inner.component_handler.borrow_mut() =
+            ComRef::from_raw(handler).map(|handler| handler.to_com_ptr());
 
         kResultOk
     }
 
-    unsafe fn create_view(&self, _name: vst3_sys::base::FIDString) -> *mut c_void {
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
         // Without specialization this is the least redundant way to check if the plugin has an
         // editor. The default implementation returns a None here.
         match self.inner.editor.borrow().as_ref() {
-            Some(editor) => Box::into_raw(WrapperView::new(self.inner.clone(), editor.clone()))
-                as *mut vst3_sys::c_void,
+            // The host owns the only reference
+            Some(editor) => ComWrapper::new(WrapperView::new(self.inner.clone(), editor.clone()))
+                .to_com_ptr::<IPlugView>()
+                .unwrap()
+                .into_raw(),
             None => std::ptr::null_mut(),
         }
     }
 }
 
-impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
-    unsafe fn set_bus_arrangements(
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IAudioProcessorTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
+    unsafe fn setBusArrangements(
         &self,
-        inputs: *mut vst3_sys::vst::SpeakerArrangement,
+        inputs: *mut SpeakerArrangement,
         num_ins: i32,
-        outputs: *mut vst3_sys::vst::SpeakerArrangement,
+        outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
         check_null_ptr!(inputs, outputs);
@@ -862,22 +831,22 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         }
     }
 
-    unsafe fn get_bus_arrangement(
+    unsafe fn getBusArrangement(
         &self,
-        dir: vst3_sys::vst::BusDirection,
+        dir: BusDirection,
         index: i32,
-        arr: *mut vst3_sys::vst::SpeakerArrangement,
+        arr: *mut SpeakerArrangement,
     ) -> tresult {
         check_null_ptr!(arr);
 
         let channel_count_to_map = |count| match count {
-            0 => vst3_sys::vst::kEmpty,
-            1 => vst3_sys::vst::kMono,
-            2 => vst3_sys::vst::kStereo,
-            5 => vst3_sys::vst::k50,
-            6 => vst3_sys::vst::k51,
-            7 => vst3_sys::vst::k70Cine,
-            8 => vst3_sys::vst::k71Cine,
+            0 => SpeakerArr::kEmpty,
+            1 => SpeakerArr::kMono,
+            2 => SpeakerArr::kStereo,
+            5 => SpeakerArr::k50,
+            6 => SpeakerArr::k51,
+            7 => SpeakerArr::k70Cine,
+            8 => SpeakerArr::k71Cine,
             n => {
                 nih_debug_assert_failure!(
                     "No defined layout for {} channels, making something up on the spot...",
@@ -888,7 +857,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         };
 
         let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-        let num_channels = if dir == vst3_sys::vst::BusDirections::kInput as i32 {
+        let num_channels = if dir == BusDirections_::kInput as i32 {
             let has_main_input = current_audio_io_layout.main_input_channels.is_some();
             let aux_input_start_idx = if has_main_input { 1 } else { 0 };
             let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
@@ -899,7 +868,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
             } else {
                 return kInvalidArgument;
             }
-        } else if dir == vst3_sys::vst::BusDirections::kOutput as i32 {
+        } else if dir == BusDirections_::kOutput as i32 {
             let has_main_output = current_audio_io_layout.main_output_channels.is_some();
             let aux_output_start_idx = if has_main_output { 1 } else { 0 };
             let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
@@ -921,40 +890,40 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         kResultOk
     }
 
-    unsafe fn can_process_sample_size(&self, symbolic_sample_size: i32) -> tresult {
-        if symbolic_sample_size == vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32 {
+    unsafe fn canProcessSampleSize(&self, symbolic_sample_size: i32) -> tresult {
+        if symbolic_sample_size == SymbolicSampleSizes_::kSample32 as i32 {
             kResultOk
         } else {
             kResultFalse
         }
     }
 
-    unsafe fn get_latency_samples(&self) -> u32 {
+    unsafe fn getLatencySamples(&self) -> u32 {
         self.inner.current_latency.load(Ordering::SeqCst)
     }
 
-    unsafe fn setup_processing(&self, setup: *const vst3_sys::vst::ProcessSetup) -> tresult {
+    unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
         check_null_ptr!(setup);
 
         // There's no special handling for offline processing at the moment
         let setup = &*setup;
         nih_debug_assert_eq!(
-            setup.symbolic_sample_size,
-            vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
+            setup.symbolicSampleSize,
+            SymbolicSampleSizes_::kSample32 as i32
         );
 
         // This is needed when activating the plugin and when restoring state
         self.inner.current_buffer_config.store(Some(BufferConfig {
-            sample_rate: setup.sample_rate as f32,
+            sample_rate: setup.sampleRate as f32,
             min_buffer_size: None,
-            max_buffer_size: setup.max_samples_per_block as u32,
+            max_buffer_size: setup.maxSamplesPerBlock as u32,
             process_mode: self.inner.current_process_mode.load(),
         }));
 
-        let mode = match setup.process_mode {
-            n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
-            n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
-            n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
+        let mode = match setup.processMode {
+            n if n == ProcessModes_::kRealtime as i32 => ProcessMode::Realtime,
+            n if n == ProcessModes_::kPrefetch as i32 => ProcessMode::Buffered,
+            n if n == ProcessModes_::kOffline as i32 => ProcessMode::Offline,
             n => {
                 nih_debug_assert_failure!("Unknown rendering mode '{}', defaulting to realtime", n);
                 ProcessMode::Realtime
@@ -968,7 +937,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         kResultOk
     }
 
-    unsafe fn set_processing(&self, state: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
         let state = state != 0;
 
         // Always reset the processing status when the plugin gets activated or deactivated
@@ -1003,7 +972,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
 
     // Clippy doesn't understand our `event_start_idx`
     #[allow(clippy::mut_range_bound)]
-    unsafe fn process(&self, data: *mut vst3_sys::vst::ProcessData) -> tresult {
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         check_null_ptr!(data);
         self.inner.heartbeat.beat();
 
@@ -1019,14 +988,14 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                 .expect("Process call without prior setup call")
                 .sample_rate;
 
-            nih_debug_assert!(data.num_inputs >= 0 && data.num_outputs >= 0);
+            nih_debug_assert!(data.numInputs >= 0 && data.numOutputs >= 0);
             nih_debug_assert_eq!(
-                data.symbolic_sample_size,
-                vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
+                data.symbolicSampleSize,
+                SymbolicSampleSizes_::kSample32 as i32
             );
-            nih_debug_assert!(data.num_samples >= 0);
+            nih_debug_assert!(data.numSamples >= 0);
 
-            let total_buffer_len = data.num_samples as usize;
+            let total_buffer_len = data.numSamples as usize;
 
             let current_audio_io_layout = self.inner.current_audio_io_layout.load();
             let has_main_input = current_audio_io_layout.main_input_channels.is_some();
@@ -1040,7 +1009,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
             //       and instead only set the number of channels to 0. In that case the
             //       'buffer_is_valid' check from below should still prevent audio processing.
             let mut is_param_flush = total_buffer_len == 0;
-            if (data.num_outputs == 0 || data.outputs.is_null())
+            if (data.numOutputs == 0 || data.outputs.is_null())
                 && (has_main_output || !current_audio_io_layout.aux_output_ports.is_empty())
             {
                 is_param_flush = true;
@@ -1057,14 +1026,14 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
 
             // First we'll go through the parameter changes. This may also include MIDI CC messages
             // if the plugin supports those
-            if let Some(param_changes) = data.input_param_changes.upgrade() {
-                let num_param_queues = param_changes.get_parameter_count();
+            if let Some(param_changes) = ComRef::from_raw(data.inputParameterChanges) {
+                let num_param_queues = param_changes.getParameterCount();
                 for change_queue_idx in 0..num_param_queues {
                     if let Some(param_change_queue) =
-                        param_changes.get_parameter_data(change_queue_idx).upgrade()
+                        ComRef::from_raw(param_changes.getParameterData(change_queue_idx))
                     {
-                        let param_hash = param_change_queue.get_parameter_id();
-                        let num_changes = param_change_queue.get_point_count();
+                        let param_hash = param_change_queue.getParameterId();
+                        let num_changes = param_change_queue.getPointCount();
                         if num_changes <= 0 {
                             continue;
                         }
@@ -1072,7 +1041,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                         let mut sample_offset = 0i32;
                         let mut value = 0.0f64;
                         for change_idx in 0..num_changes {
-                            if param_change_queue.get_point(
+                            if param_change_queue.getPoint(
                                 change_idx,
                                 &mut sample_offset,
                                 &mut value,
@@ -1142,22 +1111,22 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
             if P::MIDI_INPUT >= MidiConfig::Basic {
                 let mut note_expression_controller =
                     self.inner.note_expression_controller.borrow_mut();
-                if let Some(events) = data.input_events.upgrade() {
-                    let num_events = events.get_event_count();
+                if let Some(events) = ComRef::from_raw(data.inputEvents) {
+                    let num_events = events.getEventCount();
 
                     let mut event: MaybeUninit<_> = MaybeUninit::uninit();
                     for i in 0..num_events {
-                        let result = events.get_event(i, event.as_mut_ptr());
+                        let result = events.getEvent(i, event.as_mut_ptr());
                         nih_debug_assert_eq!(result, kResultOk);
 
                         let event = event.assume_init();
                         let timing = clamp_input_event_timing(
-                            event.sample_offset as u32,
+                            event.sampleOffset as u32,
                             total_buffer_len as u32,
                         );
 
-                        if event.type_ == EventTypes::kNoteOnEvent as u16 {
-                            let event = event.event.note_on;
+                        if event.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
+                            let event = event.__field0.noteOn;
 
                             // We need to keep track of note IDs to be able to handle not
                             // expression value events
@@ -1165,8 +1134,8 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
 
                             process_events.push(ProcessEvent::NoteEvent(NoteEvent::NoteOn {
                                 timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
+                                voice_id: if event.noteId != -1 {
+                                    Some(event.noteId)
                                 } else {
                                     None
                                 },
@@ -1174,12 +1143,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note: event.pitch as u8,
                                 velocity: event.velocity,
                             }));
-                        } else if event.type_ == EventTypes::kNoteOffEvent as u16 {
-                            let event = event.event.note_off;
+                        } else if event.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
+                            let event = event.__field0.noteOff;
                             process_events.push(ProcessEvent::NoteEvent(NoteEvent::NoteOff {
                                 timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
+                                voice_id: if event.noteId != -1 {
+                                    Some(event.noteId)
                                 } else {
                                     None
                                 },
@@ -1187,12 +1156,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note: event.pitch as u8,
                                 velocity: event.velocity,
                             }));
-                        } else if event.type_ == EventTypes::kPolyPressureEvent as u16 {
-                            let event = event.event.poly_pressure;
+                        } else if event.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
+                            let event = event.__field0.polyPressure;
                             process_events.push(ProcessEvent::NoteEvent(NoteEvent::PolyPressure {
                                 timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
+                                voice_id: if event.noteId != -1 {
+                                    Some(event.noteId)
                                 } else {
                                     None
                                 },
@@ -1200,22 +1169,24 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note: event.pitch as u8,
                                 pressure: event.pressure,
                             }));
-                        } else if event.type_ == EventTypes::kNoteExpressionValueEvent as u16 {
-                            let event = event.event.note_expression_value;
+                        } else if event.r#type
+                            == Event_::EventTypes_::kNoteExpressionValueEvent as u16
+                        {
+                            let event = event.__field0.noteExpressionValue;
                             match note_expression_controller.translate_event(timing, &event) {
                                 Some(translated_event) => {
                                     process_events.push(ProcessEvent::NoteEvent(translated_event))
                                 }
                                 None => nih_debug_assert_failure!(
                                     "Unhandled note expression type: {}",
-                                    event.type_id
+                                    event.typeId
                                 ),
                             }
-                        } else if event.type_ == EventTypes::kDataEvent as u16
-                            && event.event.data.type_ == 0
+                        } else if event.r#type == Event_::EventTypes_::kDataEvent as u16
+                            && event.__field0.data.r#type == 0
                         {
                             // 0 = kMidiSysEx
-                            let event = event.event.data;
+                            let event = event.__field0.data;
 
                             // `NoteEvent::from_midi` prints some tracing if parsing fails, which is
                             // not necessarily an error
@@ -1305,29 +1276,33 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                     let mut buffer_manager = self.inner.buffer_manager.borrow_mut();
                     let buffers =
                         buffer_manager.create_buffers(block_start, block_len, |buffer_source| {
-                            if data.num_outputs > 0
+                            if data.numOutputs > 0
                                 && !data.outputs.is_null()
-                                && !(*data.outputs).buffers.is_null()
+                                && !(*data.outputs).__field0.channelBuffers32.is_null()
                                 && has_main_output
                             {
                                 let audio_output = &*data.outputs;
-                                let ptrs =
-                                    NonNull::new(audio_output.buffers as *mut *mut f32).unwrap();
-                                let num_channels = audio_output.num_channels as usize;
+                                let ptrs = NonNull::new(
+                                    audio_output.__field0.channelBuffers32 as *mut *mut f32,
+                                )
+                                .unwrap();
+                                let num_channels = audio_output.numChannels as usize;
 
                                 *buffer_source.main_output_channel_pointers =
                                     Some(ChannelPointers { ptrs, num_channels });
                             }
 
-                            if data.num_inputs > 0
+                            if data.numInputs > 0
                                 && !data.inputs.is_null()
-                                && !(*data.inputs).buffers.is_null()
+                                && !(*data.inputs).__field0.channelBuffers32.is_null()
                                 && has_main_input
                             {
                                 let audio_input = &*data.inputs;
-                                let ptrs =
-                                    NonNull::new(audio_input.buffers as *mut *mut f32).unwrap();
-                                let num_channels = audio_input.num_channels as usize;
+                                let ptrs = NonNull::new(
+                                    audio_input.__field0.channelBuffers32 as *mut *mut f32,
+                                )
+                                .unwrap();
+                                let num_channels = audio_input.numChannels as usize;
 
                                 *buffer_source.main_input_channel_pointers =
                                     Some(ChannelPointers { ptrs, num_channels });
@@ -1340,14 +1315,16 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     .enumerate()
                                 {
                                     let aux_input_idx = aux_input_no + aux_input_start_idx;
-                                    if aux_input_idx > data.num_outputs as usize {
+                                    if aux_input_idx > data.numOutputs as usize {
                                         break;
                                     }
 
                                     let audio_input = &*data.inputs.add(aux_input_idx);
-                                    match NonNull::new(audio_input.buffers as *mut *mut f32) {
+                                    match NonNull::new(
+                                        audio_input.__field0.channelBuffers32 as *mut *mut f32,
+                                    ) {
                                         Some(ptrs) => {
-                                            let num_channels = audio_input.num_channels as usize;
+                                            let num_channels = audio_input.numChannels as usize;
 
                                             *aux_input_channel_pointers =
                                                 Some(ChannelPointers { ptrs, num_channels });
@@ -1364,14 +1341,16 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     .enumerate()
                                 {
                                     let aux_output_idx = aux_output_no + aux_output_start_idx;
-                                    if aux_output_idx > data.num_outputs as usize {
+                                    if aux_output_idx > data.numOutputs as usize {
                                         break;
                                     }
 
                                     let audio_output = &*data.outputs.add(aux_output_idx);
-                                    match NonNull::new(audio_output.buffers as *mut *mut f32) {
+                                    match NonNull::new(
+                                        audio_output.__field0.channelBuffers32 as *mut *mut f32,
+                                    ) {
                                         Some(ptrs) => {
-                                            let num_channels = audio_output.num_channels as usize;
+                                            let num_channels = audio_output.numChannels as usize;
 
                                             *aux_output_channel_pointers =
                                                 Some(ChannelPointers { ptrs, num_channels });
@@ -1406,10 +1385,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                     // information, but the methods on [`Transport`] can reconstruct these values
                     // from the other fields
                     let mut transport = Transport::new(sample_rate);
-                    if !data.context.is_null() {
-                        let context = &*data.context;
+                    if !data.processContext.is_null() {
+                        let context = &*data.processContext;
 
-                        // These constants are missing from vst3-sys, see:
+                        // These are the `ProcessContext_::StatesAndFlags_` bits, see:
                         // https://steinbergmedia.github.io/vst3_doc/vstinterfaces/structSteinberg_1_1Vst_1_1ProcessContext.html
                         transport.playing = context.state & (1 << 1) != 0; // kPlaying
                         transport.recording = context.state & (1 << 3) != 0; // kRecording
@@ -1419,13 +1398,13 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                         }
                         if context.state & (1 << 13) != 0 {
                             // kTimeSigValid
-                            transport.time_sig_numerator = Some(context.time_sig_num);
-                            transport.time_sig_denominator = Some(context.time_sig_den);
+                            transport.time_sig_numerator = Some(context.timeSigNumerator);
+                            transport.time_sig_denominator = Some(context.timeSigDenominator);
                         }
 
                         // We need to compensate for the block splitting here
                         transport.pos_samples =
-                            Some(context.project_time_samples + block_start as i64);
+                            Some(context.projectTimeSamples + block_start as i64);
                         if context.state & (1 << 9) != 0 {
                             // kProjectTimeMusicValid
                             if P::SAMPLE_ACCURATE_AUTOMATION
@@ -1434,12 +1413,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             {
                                 // kTempoValid
                                 transport.pos_beats = Some(
-                                    context.project_time_music
+                                    context.projectTimeMusic
                                         + (block_start as f64 / sample_rate as f64 / 60.0
                                             * context.tempo),
                                 );
                             } else {
-                                transport.pos_beats = Some(context.project_time_music);
+                                transport.pos_beats = Some(context.projectTimeMusic);
                             }
                         }
 
@@ -1450,16 +1429,16 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 transport.bar_start_pos_beats =
                                     match transport.bar_start_pos_beats() {
                                         Some(updated) => Some(updated),
-                                        None => Some(context.bar_position_music),
+                                        None => Some(context.barPositionMusic),
                                     };
                             } else {
-                                transport.bar_start_pos_beats = Some(context.bar_position_music);
+                                transport.bar_start_pos_beats = Some(context.barPositionMusic);
                             }
                         }
                         if context.state & (1 << 2) != 0 && context.state & (1 << 12) != 0 {
                             // kCycleActive && kCycleValid
                             transport.loop_range_beats =
-                                Some((context.cycle_start_music, context.cycle_end_music));
+                                Some((context.cycleStartMusic, context.cycleEndMusic));
                         }
                     }
 
@@ -1490,15 +1469,15 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                 };
 
                 // Send any events output by the plugin during the process cycle
-                if let Some(events) = data.output_events.upgrade() {
+                if let Some(events) = ComRef::from_raw(data.outputEvents) {
                     let mut output_events = self.inner.output_events.borrow_mut();
                     while let Some(event) = output_events.pop_front() {
                         // We'll set the correct variant on this struct, or skip to the next loop
                         // iteration if we don't handle the event type
                         let mut vst3_event: Event = mem::zeroed();
-                        vst3_event.bus_index = 0;
+                        vst3_event.busIndex = 0;
                         // There's also a ppqPos field, but uh how about no
-                        vst3_event.sample_offset = clamp_output_event_timing(
+                        vst3_event.sampleOffset = clamp_output_event_timing(
                             event.timing() + block_start as u32,
                             total_buffer_len as u32,
                         ) as i32;
@@ -1514,8 +1493,8 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note,
                                 velocity,
                             } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                                vst3_event.type_ = EventTypes::kNoteOnEvent as u16;
-                                vst3_event.event.note_on = NoteOnEvent {
+                                vst3_event.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
+                                vst3_event.__field0.noteOn = NoteOnEvent {
                                     channel: channel as i16,
                                     pitch: note as i16,
                                     tuning: 0.0,
@@ -1523,7 +1502,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     length: 0, // What?
                                     // We'll use this for our note IDs, that way we don't have to do
                                     // anything complicated here
-                                    note_id: voice_id
+                                    noteId: voice_id
                                         .unwrap_or_else(|| ((channel as i32) << 8) | note as i32),
                                 };
                             }
@@ -1534,12 +1513,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note,
                                 velocity,
                             } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                                vst3_event.type_ = EventTypes::kNoteOffEvent as u16;
-                                vst3_event.event.note_off = NoteOffEvent {
+                                vst3_event.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+                                vst3_event.__field0.noteOff = NoteOffEvent {
                                     channel: channel as i16,
                                     pitch: note as i16,
                                     velocity,
-                                    note_id: voice_id
+                                    noteId: voice_id
                                         .unwrap_or_else(|| ((channel as i32) << 8) | note as i32),
                                     tuning: 0.0,
                                 };
@@ -1559,11 +1538,11 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 note,
                                 pressure,
                             } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                                vst3_event.type_ = EventTypes::kPolyPressureEvent as u16;
-                                vst3_event.event.poly_pressure = PolyPressureEvent {
+                                vst3_event.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
+                                vst3_event.__field0.polyPressure = PolyPressureEvent {
                                     channel: channel as i16,
                                     pitch: note as i16,
-                                    note_id: voice_id
+                                    noteId: voice_id
                                         .unwrap_or_else(|| ((channel as i32) << 8) | note as i32),
                                     pressure,
                                 };
@@ -1610,9 +1589,9 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     event,
                                 ) {
                                     Some(translated_event) => {
-                                        vst3_event.type_ =
-                                            EventTypes::kNoteExpressionValueEvent as u16;
-                                        vst3_event.event.note_expression_value = translated_event;
+                                        vst3_event.r#type =
+                                            Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+                                        vst3_event.__field0.noteExpressionValue = translated_event;
                                     }
                                     None => {
                                         nih_debug_assert_failure!(
@@ -1626,9 +1605,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 channel,
                                 pressure,
                             } if P::MIDI_OUTPUT >= MidiConfig::MidiCCs => {
-                                vst3_event.type_ = EventTypes::kLegacyMIDICCOutEvent as u16;
-                                vst3_event.event.legacy_midi_cc_out = LegacyMidiCCOutEvent {
-                                    control_number: 128, // kAfterTouch
+                                vst3_event.r#type =
+                                    Event_::EventTypes_::kLegacyMIDICCOutEvent as u16;
+                                vst3_event.__field0.midiCCOut = LegacyMIDICCOutEvent {
+                                    controlNumber: 128, // kAfterTouch
                                     channel: channel as i8,
                                     value: (pressure * 127.0).round() as i8,
                                     value2: 0,
@@ -1641,9 +1621,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             } if P::MIDI_OUTPUT >= MidiConfig::MidiCCs => {
                                 let scaled = (value * ((1 << 14) - 1) as f32).round() as i32;
 
-                                vst3_event.type_ = EventTypes::kLegacyMIDICCOutEvent as u16;
-                                vst3_event.event.legacy_midi_cc_out = LegacyMidiCCOutEvent {
-                                    control_number: 129, // kPitchBend
+                                vst3_event.r#type =
+                                    Event_::EventTypes_::kLegacyMIDICCOutEvent as u16;
+                                vst3_event.__field0.midiCCOut = LegacyMIDICCOutEvent {
+                                    controlNumber: 129, // kPitchBend
                                     channel: channel as i8,
                                     value: (scaled & 0b01111111) as i8,
                                     value2: ((scaled >> 7) & 0b01111111) as i8,
@@ -1655,9 +1636,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 cc,
                                 value,
                             } if P::MIDI_OUTPUT >= MidiConfig::MidiCCs => {
-                                vst3_event.type_ = EventTypes::kLegacyMIDICCOutEvent as u16;
-                                vst3_event.event.legacy_midi_cc_out = LegacyMidiCCOutEvent {
-                                    control_number: cc,
+                                vst3_event.r#type =
+                                    Event_::EventTypes_::kLegacyMIDICCOutEvent as u16;
+                                vst3_event.__field0.midiCCOut = LegacyMIDICCOutEvent {
+                                    controlNumber: cc,
                                     channel: channel as i8,
                                     value: (value * 127.0).round() as i8,
                                     value2: 0,
@@ -1668,9 +1650,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 channel,
                                 program,
                             } if P::MIDI_OUTPUT >= MidiConfig::MidiCCs => {
-                                vst3_event.type_ = EventTypes::kLegacyMIDICCOutEvent as u16;
-                                vst3_event.event.legacy_midi_cc_out = LegacyMidiCCOutEvent {
-                                    control_number: 130, // kCtrlProgramChange
+                                vst3_event.r#type =
+                                    Event_::EventTypes_::kLegacyMIDICCOutEvent as u16;
+                                vst3_event.__field0.midiCCOut = LegacyMIDICCOutEvent {
+                                    controlNumber: 130, // kCtrlProgramChange
                                     channel: channel as i8,
                                     value: program as i8,
                                     value2: 0,
@@ -1684,16 +1667,16 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 nih_debug_assert!(padded_sysex_buffer.len() >= length);
                                 let sysex_buffer = &padded_sysex_buffer[..length];
 
-                                vst3_event.type_ = EventTypes::kDataEvent as u16;
-                                vst3_event.event.data = DataEvent {
+                                vst3_event.r#type = Event_::EventTypes_::kDataEvent as u16;
+                                vst3_event.__field0.data = DataEvent {
                                     size: sysex_buffer.len() as u32,
-                                    type_: 0, // kMidiSysEx
+                                    r#type: 0, // kMidiSysEx
                                     bytes: sysex_buffer.as_ptr(),
                                 };
 
                                 // NOTE: We need to have this call here while `sysex_buffer` is
                                 //       still in scope since the event contains pointers to it
-                                let result = events.add_event(&mut vst3_event);
+                                let result = events.addEvent(&mut vst3_event);
                                 nih_debug_assert_eq!(result, kResultOk);
                                 continue;
                             }
@@ -1705,7 +1688,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             }
                         };
 
-                        let result = events.add_event(&mut vst3_event);
+                        let result = events.addEvent(&mut vst3_event);
                         nih_debug_assert_eq!(result, kResultOk);
                     }
                 }
@@ -1744,7 +1727,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         })
     }
 
-    unsafe fn get_tail_samples(&self) -> u32 {
+    unsafe fn getTailSamples(&self) -> u32 {
         // https://github.com/steinbergmedia/vst3_pluginterfaces/blob/2ad397ade5b51007860bedb3b01b8afd2c5f6fba/vst/ivstaudioprocessor.h#L145-L159
         match self.inner.last_process_status.load() {
             ProcessStatus::Tail(samples) => samples,
@@ -1754,13 +1737,13 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> IMidiMapping for Wrapper<P> {
-    unsafe fn get_midi_controller_assignment(
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IMidiMappingTrait for Wrapper<P, GAIN_REDUCTION> {
+    unsafe fn getMidiControllerAssignment(
         &self,
         bus_index: i32,
         channel: i16,
-        midi_cc_number: vst3_com::vst::CtrlNumber,
-        param_id: *mut vst3_com::vst::ParamID,
+        midi_cc_number: CtrlNumber,
+        param_id: *mut ParamID,
     ) -> tresult {
         if P::MIDI_INPUT < MidiConfig::MidiCCs
             || bus_index != 0
@@ -1781,8 +1764,10 @@ impl<P: Vst3Plugin> IMidiMapping for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> INoteExpressionController for Wrapper<P> {
-    unsafe fn get_note_expression_count(&self, bus_idx: i32, _channel: i16) -> i32 {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> INoteExpressionControllerTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
+    unsafe fn getNoteExpressionCount(&self, bus_idx: i32, _channel: i16) -> i32 {
         // Apparently you need to define the predefined note expressions. Thanks VST3.
         if P::MIDI_INPUT >= MidiConfig::Basic && bus_idx == 0 {
             note_expressions::KNOWN_NOTE_EXPRESSIONS.len() as i32
@@ -1791,7 +1776,7 @@ impl<P: Vst3Plugin> INoteExpressionController for Wrapper<P> {
         }
     }
 
-    unsafe fn get_note_expression_info(
+    unsafe fn getNoteExpressionInfo(
         &self,
         bus_idx: i32,
         _channel: i16,
@@ -1813,37 +1798,37 @@ impl<P: Vst3Plugin> INoteExpressionController for Wrapper<P> {
         let info = &mut *info;
         let note_expression_info =
             &note_expressions::KNOWN_NOTE_EXPRESSIONS[note_expression_idx as usize];
-        info.type_id = note_expression_info.type_id;
+        info.typeId = note_expression_info.type_id;
         u16strlcpy(&mut info.title, note_expression_info.title);
-        u16strlcpy(&mut info.short_title, note_expression_info.title);
+        u16strlcpy(&mut info.shortTitle, note_expression_info.title);
         u16strlcpy(&mut info.units, note_expression_info.unit);
-        info.unit_id = kNoParentUnitId;
+        info.unitId = kNoParentUnitId;
         // This should not be needed since they're predefined, but then again you'd think you also
         // wouldn't need to define predefined note expressions now do you?
-        info.value_desc = NoteExpressionValueDescription {
-            default_value: 0.5,
-            min: 0.0,
-            max: 1.0,
-            step_count: 0,
+        info.valueDesc = NoteExpressionValueDescription {
+            defaultValue: 0.5,
+            minimum: 0.0,
+            maximum: 1.0,
+            stepCount: 0,
         };
-        info.id = kNoParamId;
+        info.associatedParameterId = kNoParamId;
         info.flags = 1 << 2; // kIsAbsolute
 
         kResultOk
     }
 
-    unsafe fn get_note_expression_string_by_value(
+    unsafe fn getNoteExpressionStringByValue(
         &self,
         _bus_idx: i32,
         _channel: i16,
         _id: u32,
         _value: f64,
-        _string: *mut TChar,
+        _string: *mut String128,
     ) -> tresult {
         kResultFalse
     }
 
-    unsafe fn get_note_expression_value_by_string(
+    unsafe fn getNoteExpressionValueByString(
         &self,
         _bus_idx: i32,
         _channel: i16,
@@ -1855,23 +1840,25 @@ impl<P: Vst3Plugin> INoteExpressionController for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> IProcessContextRequirements for Wrapper<P> {
-    unsafe fn get_process_context_requirements(&self) -> u32 {
-        IProcessContextRequirementsFlags::kNeedProjectTimeMusic
-            | IProcessContextRequirementsFlags::kNeedBarPositionMusic
-            | IProcessContextRequirementsFlags::kNeedCycleMusic
-            | IProcessContextRequirementsFlags::kNeedTimeSignature
-            | IProcessContextRequirementsFlags::kNeedTempo
-            | IProcessContextRequirementsFlags::kNeedTransportState
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IProcessContextRequirementsTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
+    unsafe fn getProcessContextRequirements(&self) -> u32 {
+        IProcessContextRequirements_::Flags_::kNeedProjectTimeMusic
+            | IProcessContextRequirements_::Flags_::kNeedBarPositionMusic
+            | IProcessContextRequirements_::Flags_::kNeedCycleMusic
+            | IProcessContextRequirements_::Flags_::kNeedTimeSignature
+            | IProcessContextRequirements_::Flags_::kNeedTempo
+            | IProcessContextRequirements_::Flags_::kNeedTransportState
     }
 }
 
-impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
-    unsafe fn get_unit_count(&self) -> i32 {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IUnitInfoTrait for Wrapper<P, GAIN_REDUCTION> {
+    unsafe fn getUnitCount(&self) -> i32 {
         self.inner.param_units.len() as i32
     }
 
-    unsafe fn get_unit_info(&self, unit_index: i32, info: *mut UnitInfo) -> tresult {
+    unsafe fn getUnitInfo(&self, unit_index: i32, info: *mut UnitInfo) -> tresult {
         check_null_ptr!(info);
 
         match self.inner.param_units.info(unit_index as usize) {
@@ -1880,9 +1867,9 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
 
                 let info = &mut *info;
                 info.id = unit_id;
-                info.parent_unit_id = unit_info.parent_id;
+                info.parentUnitId = unit_info.parent_id;
                 u16strlcpy(&mut info.name, &unit_info.name);
-                info.program_list_id = kNoProgramListId;
+                info.programListId = kNoProgramListId;
 
                 kResultOk
             }
@@ -1890,63 +1877,59 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
         }
     }
 
-    unsafe fn get_program_list_count(&self) -> i32 {
+    unsafe fn getProgramListCount(&self) -> i32 {
         // TODO: Do we want program lists? Probably not, CLAP doesn't even support them.
         0
     }
 
-    unsafe fn get_program_list_info(
-        &self,
-        _list_index: i32,
-        _info: *mut ProgramListInfo,
-    ) -> tresult {
+    unsafe fn getProgramListInfo(&self, _list_index: i32, _info: *mut ProgramListInfo) -> tresult {
         kInvalidArgument
     }
 
-    unsafe fn get_program_name(
+    unsafe fn getProgramName(
         &self,
         _list_id: i32,
         _program_index: i32,
-        _name: *mut u16,
+        _name: *mut String128,
     ) -> tresult {
         kInvalidArgument
     }
 
-    unsafe fn get_program_info(
+    unsafe fn getProgramInfo(
         &self,
         _list_id: i32,
         _program_index: i32,
-        _attribute_id: *const u8,
-        _attribute_value: *mut u16,
+        _attribute_id: *const std::ffi::c_char,
+        _attribute_value: *mut String128,
     ) -> tresult {
         kInvalidArgument
     }
 
-    unsafe fn has_program_pitch_names(&self, _id: i32, _index: i32) -> tresult {
+    unsafe fn hasProgramPitchNames(&self, _id: i32, _index: i32) -> tresult {
         // TODO: Support note names once someone requests it
         kInvalidArgument
     }
 
-    unsafe fn get_program_pitch_name(
+    unsafe fn getProgramPitchName(
         &self,
         _id: i32,
         _index: i32,
         _pitch: i16,
-        _name: *mut u16,
+        _name: *mut String128,
     ) -> tresult {
         kInvalidArgument
     }
 
-    unsafe fn get_selected_unit(&self) -> i32 {
+    unsafe fn getSelectedUnit(&self) -> i32 {
         // No! Steinberg! I don't want any of this! I just want to group parameters!
         kRootUnitId
     }
 
-    unsafe fn select_unit(&self, _id: i32) -> tresult {
+    unsafe fn selectUnit(&self, _id: i32) -> tresult {
         kResultFalse
     }
 
-    unsafe fn get_unit_by_bus(
+    unsafe fn getUnitByBus(
         &self,
         _type_: i32,
         _dir: i32,
@@ -1958,18 +1941,20 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
         kResultFalse
     }
 
-    unsafe fn set_unit_program_data(
+    unsafe fn setUnitProgramData(
         &self,
         _list_or_unit: i32,
         _program_idx: i32,
-        _data: SharedVstPtr<dyn IBStream>,
+        _data: *mut IBStream,
     ) -> tresult {
         kInvalidArgument
     }
 }
 
-impl<P: Vst3Plugin> IGainReductionInfo for Wrapper<P> {
-    unsafe fn get_gain_reduction_value_in_db(&self) -> f64 {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IGainReductionInfoTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
+    unsafe fn getGainReductionValueInDb(&self) -> f64 {
         // Hosts can only query this interface if the plugin reports its gain reduction
         match &self.inner.gain_reduction_meter {
             // This also catches NaN values and positive gain, which the interface doesn't allow
@@ -1979,7 +1964,9 @@ impl<P: Vst3Plugin> IGainReductionInfo for Wrapper<P> {
     }
 }
 
-impl<P: Vst3Plugin> IReaperUIEmbedInterface for Wrapper<P> {
+impl<P: Vst3Plugin, const GAIN_REDUCTION: bool> IReaperUIEmbedInterfaceTrait
+    for Wrapper<P, GAIN_REDUCTION>
+{
     unsafe fn embed_message(&self, msg: i32, parm2: isize, parm3: isize) -> isize {
         let Some(embed) = &self.inner.reaper_embed else {
             return 0;
@@ -2008,7 +1995,9 @@ mod reaper_embed_tests {
         EmbedSizeHints, GuiContext, Params, Plugin, ProcessContext, ReaperEmbed, Vst3SubCategory,
     };
     use crate::reaper_embed::{msg, RawDrawInfo, RawSizeHints};
+    use atomic_float::AtomicF32;
     use std::sync::Mutex as StdMutex;
+    use vst3::{ComPtr, Interface};
 
     struct NoParams;
     unsafe impl Params for NoParams {
@@ -2019,6 +2008,9 @@ mod reaper_embed_tests {
 
     macro_rules! test_plugin {
         ($name:ident, $id:literal, $embed:expr) => {
+            test_plugin!($name, $id, $embed, None);
+        };
+        ($name:ident, $id:literal, $embed:expr, $meter:expr) => {
             #[derive(Default)]
             struct $name;
             impl Plugin for $name {
@@ -2032,6 +2024,9 @@ mod reaper_embed_tests {
                 type BackgroundTask = ();
                 fn params(&self) -> Arc<dyn Params> {
                     Arc::new(NoParams)
+                }
+                fn gain_reduction_meter(&self) -> Option<Arc<AtomicF32>> {
+                    $meter
                 }
                 fn process(
                     &mut self,
@@ -2105,6 +2100,24 @@ mod reaper_embed_tests {
     test_plugin!(Plain, b"nih-embed-plain!", None);
     test_plugin!(Embedded, b"nih-embed-yes!!!", Some(Box::new(Recorder)));
     test_plugin!(Panicking, b"nih-embed-panic!", Some(Box::new(Panicky)));
+    test_plugin!(
+        Metered,
+        b"nih-embed-meter!",
+        None,
+        Some(Arc::new(AtomicF32::new(-3.5)))
+    );
+
+    /// A new instance of `P` the way the factory makes one, as the host's `IComponent`.
+    fn instance<P: Vst3Plugin>() -> ComPtr<IComponent> {
+        let obj = create_instance::<P>(&IComponent::IID).expect("an IComponent");
+        unsafe { ComPtr::from_raw(obj as *mut IComponent) }.unwrap()
+    }
+
+    /// The instance's `IReaperUIEmbedInterface`, as REAPER queries it.
+    fn embed_of(w: &ComPtr<IComponent>) -> ComPtr<IReaperUIEmbedInterface> {
+        w.cast::<IReaperUIEmbedInterface>()
+            .expect("REAPER can query the embed interface")
+    }
 
     /// A C++ `REAPER_FXEMBED_IBitmap` as REAPER lays it out: the vtable pointer first.
     #[repr(C)]
@@ -2171,34 +2184,89 @@ mod reaper_embed_tests {
         }
     }
 
-    unsafe fn query_embed(w: &Wrapper<impl Vst3Plugin>) -> tresult {
-        let mut obj = std::ptr::null_mut();
-        let iid = <dyn IReaperUIEmbedInterface as ComInterface>::IID;
-        let r = w.query_interface(&iid, &mut obj);
-        if r == kResultOk {
-            w.release();
-        }
-        r
-    }
-
     #[test]
     fn the_interface_has_reapers_iid() {
         // DECLARE_CLASS_IID (IReaperUIEmbedInterface, 0x049bf9e7, 0xbc74ead0, 0xc4101e86, 0x7f725981)
-        let iid = <dyn IReaperUIEmbedInterface as ComInterface>::IID;
+        let iid = IReaperUIEmbedInterface::IID;
         let want: [u8; 16] = [
             0x04, 0x9b, 0xf9, 0xe7, 0xbc, 0x74, 0xea, 0xd0, 0xc4, 0x10, 0x1e, 0x86, 0x7f, 0x72,
             0x59, 0x81,
         ];
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(iid.data, want);
+        assert_eq!(iid, want);
+        // COM's GUID layout: the first three fields little-endian
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            iid,
+            [
+                0xe7, 0xf9, 0x9b, 0x04, 0x74, 0xbc, 0xd0, 0xea, 0xc4, 0x10, 0x1e, 0x86, 0x7f, 0x72,
+                0x59, 0x81,
+            ]
+        );
         let _ = want;
     }
 
     #[test]
+    fn the_gain_reduction_interface_has_presonus_iid() {
+        // DECLARE_CLASS_IID (IGainReductionInfo, 0x8E3C292C, 0x95924F9D, 0xB2590B1E, 0x100E4198)
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            IGainReductionInfo::IID,
+            [
+                0x8e, 0x3c, 0x29, 0x2c, 0x95, 0x92, 0x4f, 0x9d, 0xb2, 0x59, 0x0b, 0x1e, 0x10, 0x0e,
+                0x41, 0x98,
+            ]
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            IGainReductionInfo::IID,
+            [
+                0x2c, 0x29, 0x3c, 0x8e, 0x92, 0x95, 0x9d, 0x4f, 0xb2, 0x59, 0x0b, 0x1e, 0x10, 0x0e,
+                0x41, 0x98,
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_plugin_with_a_meter_answers_for_gain_reduction() {
+        let plain = instance::<Plain>();
+        assert!(plain.cast::<IGainReductionInfo>().is_none());
+        assert!(
+            embed_of(&plain).cast::<IGainReductionInfo>().is_none(),
+            "from any of the object's interfaces"
+        );
+
+        let metered = instance::<Metered>();
+        let gr = metered
+            .cast::<IGainReductionInfo>()
+            .expect("a plugin with a meter has the interface");
+        assert_eq!(unsafe { gr.getGainReductionValueInDb() }, -3.5);
+        assert!(gr.cast::<IEditController>().is_some(), "and back");
+        assert!(embed_of(&metered).cast::<IGainReductionInfo>().is_some());
+    }
+
+    #[test]
+    fn the_instance_answers_the_interfaces_it_had() {
+        let w = instance::<Plain>();
+        assert!(w.cast::<FUnknown>().is_some());
+        assert!(w.cast::<vst3::Steinberg::IPluginBase>().is_some());
+        assert!(w.cast::<IEditController>().is_some());
+        assert!(w.cast::<IAudioProcessor>().is_some());
+        assert!(w.cast::<IMidiMapping>().is_some());
+        assert!(w.cast::<INoteExpressionController>().is_some());
+        assert!(w.cast::<IProcessContextRequirements>().is_some());
+        assert!(w.cast::<IUnitInfo>().is_some());
+        assert!(w.cast::<IPlugView>().is_none());
+        assert!(
+            create_instance::<Plain>(&IPlugView::IID).is_none(),
+            "the factory refuses what the instance doesn't implement"
+        );
+    }
+
+    #[test]
     fn a_plugin_without_an_embed_says_embedding_is_unsupported() {
-        let w = Wrapper::<Plain>::new();
+        let w = embed_of(&instance::<Plain>());
         unsafe {
-            assert_eq!(query_embed(&w), kResultOk, "REAPER can still query it");
             assert_eq!(w.embed_message(msg::IS_SUPPORTED, 0, 0), 0);
             let mut info = draw_info(0);
             let p3 = &mut info as *mut RawDrawInfo as isize;
@@ -2208,7 +2276,7 @@ mod reaper_embed_tests {
 
     #[test]
     fn a_panic_in_the_embed_answers_0_and_the_next_message_still_arrives() {
-        let w = Wrapper::<Panicking>::new();
+        let w = embed_of(&instance::<Panicking>());
         let vt = vtable();
         let mut bmp = FakeBitmap {
             vtbl: &vt,
@@ -2233,9 +2301,8 @@ mod reaper_embed_tests {
     #[test]
     fn messages_reach_the_plugins_embed() {
         SEEN.lock().unwrap().clear();
-        let w = Wrapper::<Embedded>::new();
+        let w = embed_of(&instance::<Embedded>());
         unsafe {
-            assert_eq!(query_embed(&w), kResultOk);
             assert_eq!(w.embed_message(msg::IS_SUPPORTED, 0, 0), 1);
             w.embed_message(msg::CREATE, 0, 0);
 

@@ -1,13 +1,14 @@
 use std::cmp;
 use std::ops::Deref;
-use vst3_sys::interfaces::IUnknown;
-use vst3_sys::vst::TChar;
-use vst3_sys::ComInterface;
+use std::ptr::NonNull;
+use vst3::com_scrape_types::{InterfaceList, Wrapper};
+use vst3::Steinberg::Vst::TChar;
+use vst3::{Class, ComWrapper, Interface};
 use widestring::U16CString;
 
 /// When `Plugin::MIDI_INPUT` is set to `MidiConfig::MidiCCs` or higher then we'll register 130*16
 /// additional parameters to handle MIDI CCs, channel pressure, and pitch bend, in that order.
-/// vst3-sys doesn't expose these constants.
+/// The `vst3` crate doesn't expose these constants.
 pub const VST3_MIDI_CCS: u32 = 130;
 pub const VST3_MIDI_CHANNELS: u32 = 16;
 /// The number of parameters we'll need to register if the plugin accepts MIDI CCs.
@@ -36,6 +37,153 @@ macro_rules! check_null_ptr_msg {
     };
 }
 
+/// Declares a one-method COM interface the `vst3` crate doesn't have, laid out the way the crate's
+/// generated bindings are: the interface pointer type, its vtable, the `{Name}Trait` a class
+/// implements (and that a `ComPtr` to the interface can call), and the vtable for a class. `iid`
+/// takes the four words of the C++ `DECLARE_CLASS_IID`/`INLINE_UID`.
+macro_rules! com_interface {
+    (
+        $(#[$attr:meta])*
+        pub interface $name:ident {
+            iid: ($a:expr, $b:expr, $c:expr, $d:expr),
+            vtbl: $vtbl:ident,
+            trait: $trait_:ident,
+            $(#[$mattr:meta])*
+            fn $method:ident(&self $(, $arg:ident: $arg_ty:ty)* $(,)?) -> $ret:ty;
+        }
+    ) => {
+        $(#[$attr])*
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        pub struct $name {
+            pub vtbl: *const $vtbl,
+        }
+
+        unsafe impl Send for $name {}
+        unsafe impl Sync for $name {}
+        unsafe impl ::vst3::com_scrape_types::Inherits<::vst3::Steinberg::FUnknown> for $name {}
+
+        impl ::vst3::com_scrape_types::Unknown for $name {
+            #[inline]
+            unsafe fn query_interface(
+                this: *mut Self,
+                iid: &::vst3::com_scrape_types::Guid,
+            ) -> Option<*mut ::std::ffi::c_void> {
+                <::vst3::Steinberg::FUnknown as ::vst3::com_scrape_types::Unknown>::query_interface(
+                    this as *mut ::vst3::Steinberg::FUnknown,
+                    iid,
+                )
+            }
+
+            #[inline]
+            unsafe fn add_ref(this: *mut Self) -> usize {
+                <::vst3::Steinberg::FUnknown as ::vst3::com_scrape_types::Unknown>::add_ref(
+                    this as *mut ::vst3::Steinberg::FUnknown,
+                )
+            }
+
+            #[inline]
+            unsafe fn release(this: *mut Self) -> usize {
+                <::vst3::Steinberg::FUnknown as ::vst3::com_scrape_types::Unknown>::release(
+                    this as *mut ::vst3::Steinberg::FUnknown,
+                )
+            }
+        }
+
+        unsafe impl ::vst3::com_scrape_types::Interface for $name {
+            type Vtbl = $vtbl;
+            const IID: ::vst3::com_scrape_types::Guid =
+                $crate::wrapper::vst3::util::tuid_as_guid(::vst3::uid($a, $b, $c, $d));
+
+            #[inline]
+            fn inherits(iid: &::vst3::com_scrape_types::Guid) -> bool {
+                iid == &Self::IID
+                    || <::vst3::Steinberg::FUnknown as ::vst3::com_scrape_types::Interface>::inherits(
+                        iid,
+                    )
+            }
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        #[allow(non_snake_case)]
+        pub struct $vtbl {
+            pub base: ::vst3::Steinberg::FUnknownVtbl,
+            pub $method: unsafe extern "system" fn(this: *mut $name $(, $arg: $arg_ty)*) -> $ret,
+        }
+
+        #[allow(non_snake_case)]
+        pub trait $trait_ {
+            $(#[$mattr])*
+            unsafe fn $method(&self $(, $arg: $arg_ty)*) -> $ret;
+        }
+
+        impl<P> $trait_ for P
+        where
+            P: ::vst3::com_scrape_types::SmartPtr,
+            P::Target: ::vst3::com_scrape_types::Inherits<$name>,
+        {
+            #[inline]
+            unsafe fn $method(&self $(, $arg: $arg_ty)*) -> $ret {
+                let ptr = self.ptr() as *mut $name;
+                ((*(*ptr).vtbl).$method)(ptr $(, $arg)*)
+            }
+        }
+
+        impl $name {
+            const fn make_vtbl<C, W, const OFFSET: isize>() -> $vtbl
+            where
+                C: $trait_ + ::vst3::Class,
+                W: ::vst3::com_scrape_types::Wrapper<C>,
+            {
+                #[allow(non_snake_case)]
+                unsafe extern "system" fn $method<C, W, const OFFSET: isize>(
+                    this: *mut $name
+                    $(, $arg: $arg_ty)*
+                ) -> $ret
+                where
+                    C: $trait_ + ::vst3::Class,
+                    W: ::vst3::com_scrape_types::Wrapper<C>,
+                {
+                    let header_ptr =
+                        (this as *mut u8).offset(-OFFSET) as *mut ::vst3::com_scrape_types::Header<C>;
+                    let ptr = <W as ::vst3::com_scrape_types::Wrapper<C>>::data_from_header(header_ptr);
+                    (*ptr).$method($($arg),*)
+                }
+
+                $vtbl {
+                    base: ::vst3::Steinberg::FUnknown::make_vtbl::<C, W, OFFSET>(),
+                    $method: $method::<C, W, OFFSET>,
+                }
+            }
+        }
+
+        unsafe impl<C, W, const OFFSET: isize> ::vst3::com_scrape_types::Construct<C, W, OFFSET>
+            for $name
+        where
+            C: $trait_ + ::vst3::Class,
+            W: ::vst3::com_scrape_types::Wrapper<C>,
+        {
+            const OBJ: Self = $name {
+                vtbl: &Self::make_vtbl::<C, W, OFFSET>(),
+            };
+        }
+    };
+}
+
+/// A `TUID` as the [`Guid`][vst3::com_scrape_types::Guid] interfaces are queried by. The `vst3`
+/// crate's own version of this is private.
+pub const fn tuid_as_guid(tuid: vst3::Steinberg::TUID) -> vst3::com_scrape_types::Guid {
+    let mut guid = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        guid[i] = tuid[i] as u8;
+        i += 1;
+    }
+
+    guid
+}
+
 /// The same as [`strlcpy()`], but for VST3's fun UTF-16 strings instead.
 pub fn u16strlcpy(dest: &mut [TChar], src: &str) {
     if dest.is_empty() {
@@ -50,71 +198,63 @@ pub fn u16strlcpy(dest: &mut [TChar], src: &str) {
         }
     };
     let src_utf16_chars = src_utf16.as_slice();
-    let src_utf16_chars_signed: &[TChar] =
-        unsafe { &*(src_utf16_chars as *const [u16] as *const [TChar]) };
 
     // Make sure there's always room for a null terminator
-    let copy_len = cmp::min(dest.len() - 1, src_utf16_chars_signed.len());
-    dest[..copy_len].copy_from_slice(&src_utf16_chars_signed[..copy_len]);
+    let copy_len = cmp::min(dest.len() - 1, src_utf16_chars.len());
+    dest[..copy_len].copy_from_slice(&src_utf16_chars[..copy_len]);
     dest[copy_len] = 0;
 }
 
-/// Send+Sync wrapper for these interface pointers.
-#[repr(transparent)]
-pub struct VstPtr<T: vst3_sys::ComInterface + ?Sized> {
-    ptr: vst3_sys::VstPtr<T>,
+/// An owning reference to one of our own COM objects, i.e. a `C` that lives in a [`ComWrapper`].
+/// The `vst3` crate's `ComPtr` only points to interfaces.
+pub struct ObjectPtr<C: Class> {
+    ptr: NonNull<C>,
 }
 
-/// The same as [`VstPtr`] with shared semnatics, but for objects we defined ourself since `VstPtr`
-/// only works for interfaces.
-#[repr(transparent)]
-pub struct ObjectPtr<T: IUnknown> {
-    ptr: *const T,
-}
-
-impl<T: ComInterface + ?Sized> Deref for VstPtr<T> {
-    type Target = vst3_sys::VstPtr<T>;
+impl<C: Class> Deref for ObjectPtr<C> {
+    type Target = C;
 
     fn deref(&self) -> &Self::Target {
-        &self.ptr
+        unsafe { self.ptr.as_ref() }
     }
 }
 
-impl<T: IUnknown> Deref for ObjectPtr<T> {
-    type Target = T;
+impl<C: Class> ObjectPtr<C> {
+    /// Create a smart pointer for an existing reference counted object.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must live in a [`ComWrapper`].
+    pub unsafe fn from_wrapped(obj: &C) -> Self {
+        let ptr = NonNull::from(obj);
+        <ComWrapper<C> as Wrapper<C>>::add_ref(ptr.as_ptr());
 
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.ptr }
-    }
-}
-
-impl<T: vst3_sys::ComInterface + ?Sized> From<vst3_sys::VstPtr<T>> for VstPtr<T> {
-    fn from(ptr: vst3_sys::VstPtr<T>) -> Self {
         Self { ptr }
     }
 }
 
-impl<T: IUnknown> From<&T> for ObjectPtr<T> {
-    /// Create a smart pointer for an existing reference counted object.
-    fn from(obj: &T) -> Self {
-        unsafe { obj.add_ref() };
-        Self { ptr: obj }
-    }
-}
-
-impl<T: IUnknown> Drop for ObjectPtr<T> {
+impl<C: Class> Drop for ObjectPtr<C> {
     fn drop(&mut self) {
-        unsafe { (*self).release() };
+        unsafe { <ComWrapper<C> as Wrapper<C>>::release(self.ptr.as_ptr()) };
     }
 }
 
-/// SAFETY: Sharing these pointers across thread is s safe as they have internal atomic reference
-/// counting, so as long as a `VstPtr<T>` handle exists the object will stay alive.
-unsafe impl<T: ComInterface + ?Sized> Send for VstPtr<T> {}
-unsafe impl<T: ComInterface + ?Sized> Sync for VstPtr<T> {}
+/// SAFETY: Sharing these pointers across threads is safe as they have internal atomic reference
+/// counting, so as long as an `ObjectPtr<T>` handle exists the object will stay alive.
+unsafe impl<C: Class> Send for ObjectPtr<C> {}
+unsafe impl<C: Class> Sync for ObjectPtr<C> {}
 
-unsafe impl<T: IUnknown> Send for ObjectPtr<T> {}
-unsafe impl<T: IUnknown> Sync for ObjectPtr<T> {}
+/// A pointer to `obj`'s `I` interface, without touching its reference count.
+///
+/// # Safety
+///
+/// `obj` must live in a [`ComWrapper`], and `I` must be in `C`'s interface list.
+pub unsafe fn interface_ptr<C: Class, I: Interface>(obj: &C) -> *mut I {
+    let header = <ComWrapper<C> as Wrapper<C>>::header_from_data(obj as *const C as *mut C);
+    let offset = C::Interfaces::query(&I::IID).expect("The interface is not in the class's list");
+
+    (header as *mut u8).offset(offset) as *mut I
+}
 
 #[cfg(test)]
 mod miri {
@@ -128,7 +268,7 @@ mod miri {
         u16strlcpy(&mut dest, "Hello, world!");
 
         assert_eq!(
-            unsafe { U16CStr::from_ptr_str(dest.as_ptr() as *const u16) }
+            unsafe { U16CStr::from_ptr_str(dest.as_ptr()) }
                 .to_string()
                 .unwrap(),
             "Hello, world!"
@@ -141,7 +281,7 @@ mod miri {
         u16strlcpy(&mut dest, "Hello, world!");
 
         assert_eq!(
-            unsafe { U16CStr::from_ptr_str(dest.as_ptr() as *const u16) }
+            unsafe { U16CStr::from_ptr_str(dest.as_ptr()) }
                 .to_string()
                 .unwrap(),
             "Hello"
